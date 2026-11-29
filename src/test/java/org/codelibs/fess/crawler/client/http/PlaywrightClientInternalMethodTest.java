@@ -15,13 +15,19 @@
  */
 package org.codelibs.fess.crawler.client.http;
 
+import java.lang.reflect.Proxy;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
 import org.dbflute.utflute.core.PlainTestCase;
+
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.HttpHeader;
 
 /**
  * Test class for PlaywrightClient internal helper methods.
@@ -41,6 +47,52 @@ public class PlaywrightClientInternalMethodTest extends PlainTestCase {
     protected void tearDown(final TestInfo testInfo) throws Exception {
         playwrightClient = null;
         super.tearDown(testInfo);
+    }
+
+    // ==================== header tests ====================
+
+    private static HttpHeader header(final String name, final String value) {
+        final HttpHeader header = new HttpHeader();
+        header.name = name;
+        header.value = value;
+        return header;
+    }
+
+    /** A response that answers headersArray() only. */
+    private static Response responseWith(final HttpHeader... headers) {
+        return (Response) Proxy.newProxyInstance(Response.class.getClassLoader(), new Class<?>[] { Response.class },
+                (proxy, method, args) -> {
+                    if ("headersArray".equals(method.getName())) {
+                        return Arrays.asList(headers);
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    /**
+     * A repeated header keeps its last line under its lower-case name, not the lines joined with ", ".
+     */
+    @Test
+    public void test_toHeaderMap_lastLineUnderLowerCaseName() {
+        final Map<String, String> headers = PlaywrightClient.toHeaderMap(List.of(header("Content-Length", "10"),
+                header("content-length", "10"), header("ETag", "\"a\""), header("ETag", "\"b\""), header("X-Null", null)));
+        assertEquals(Map.of("content-length", "10", "etag", "\"b\""), headers);
+        assertEquals(10L, playwrightClient.getDeclaredContentLength(headers));
+        assertTrue(PlaywrightClient.toHeaderMap(null).isEmpty());
+    }
+
+    /**
+     * The content type, charset and last modified date are read from the last line of a repeated header.
+     */
+    @Test
+    public void test_getHeaderValue_repeatedHeader() {
+        final Response response =
+                responseWith(header("Content-Type", "text/plain; charset=UTF-8"), header("Content-Type", "text/plain; charset=UTF-8"),
+                        header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"), header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"));
+        assertEquals("text/plain", playwrightClient.getContentType(response));
+        assertEquals("UTF-8", playwrightClient.getCharSet(response));
+        assertNotNull(playwrightClient.getLastModified(response));
+        assertNull(playwrightClient.getHeaderValue(responseWith(), "content-type"));
     }
 
     // ==================== getDeclaredContentLength tests ====================
