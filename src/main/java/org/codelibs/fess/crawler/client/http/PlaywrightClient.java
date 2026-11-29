@@ -94,6 +94,7 @@ import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.Cookie;
+import com.microsoft.playwright.options.HttpHeader;
 import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.options.Proxy;
 import com.microsoft.playwright.options.RequestOptions;
@@ -1517,9 +1518,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             logger.debug("Response - StatusCode: {}, CharSet: {}, LastModified: {}", statusCode, charSet, responseData.getLastModified());
         }
 
-        // Read the headers once: every allHeaders() call is a round trip to the browser process.
-        final Map<String, String> headers = response.allHeaders();
+        // Read the headers once: every headersArray() call is a round trip to the browser process.
+        final List<HttpHeader> headerLines = response.headersArray();
+        final Map<String, String> headers = toHeaderMap(headerLines);
         headers.forEach(responseData::addMetaData);
+        // every line of a repeated header, such as two X-Robots-Tag lines
+        headerLines.forEach(header -> responseData.addHeader(header.name, header.value));
 
         if (logger.isDebugEnabled()) {
             logger.debug("Response headers count: {}", headers.size());
@@ -1810,7 +1814,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final APIResponse response = browserContext.request().get(robotsTxtUrl, RequestOptions.create().setMaxRedirects(0));
         try {
             final int statusCode = response.status();
-            final Map<String, String> headers = response.headers();
+            final Map<String, String> headers = toHeaderMap(response.headersArray());
             byte[] body = null;
             String charset = null;
             if (statusCode >= 200 && statusCode < 300) {
@@ -1849,13 +1853,48 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
+     * Gets the headers of a response keyed by lower-case name, with the value of the last line of each.
+     * <p>
+     * Playwright's {@code allHeaders()}, {@code headers()} and {@code headerValue()} join the lines of a repeated
+     * header with ", ", which makes a header that holds one value, such as {@code Content-Length},
+     * {@code Last-Modified} or {@code ETag}, one that cannot be parsed. The HTTP client of fess-crawler keeps the
+     * last line as well.
+     * </p>
+     *
+     * @param headerLines The header lines of the response, in the order received.
+     * @return The headers keyed by lower-case name.
+     */
+    protected static Map<String, String> toHeaderMap(final List<HttpHeader> headerLines) {
+        final Map<String, String> headers = new LinkedHashMap<>();
+        if (headerLines != null) {
+            for (final HttpHeader header : headerLines) {
+                if (header.name != null && header.value != null) {
+                    headers.put(header.name.toLowerCase(Locale.ROOT), header.value);
+                }
+            }
+        }
+        return headers;
+    }
+
+    /**
+     * Gets the value of the last line of a response header, as {@link #toHeaderMap(List)} does.
+     *
+     * @param response The response.
+     * @param name The lower-case header name.
+     * @return The value, or null if the header is absent.
+     */
+    protected String getHeaderValue(final Response response, final String name) {
+        return toHeaderMap(response.headersArray()).get(name);
+    }
+
+    /**
      * Gets the content type from the response.
      *
      * @param response The response.
      * @return The content type.
      */
     protected String getContentType(final Response response) {
-        final String contentType = response.headerValue("content-type");
+        final String contentType = getHeaderValue(response, "content-type");
         if (StringUtil.isNotBlank(contentType)) {
             return contentType.split(";")[0].trim();
         }
@@ -1869,7 +1908,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @return The last modified date.
      */
     protected Date getLastModified(final Response response) {
-        return parseDate(response.headerValue("last-modified"));
+        return parseDate(getHeaderValue(response, "last-modified"));
     }
 
     /**
@@ -2007,7 +2046,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @return The character set.
      */
     protected String getCharSet(final Response response) {
-        final String contentType = response.headerValue("content-type");
+        final String contentType = getHeaderValue(response, "content-type");
         if (StringUtil.isNotBlank(contentType)) {
             final String[] result = StreamUtil.split(contentType, ";").get(stream -> stream.map(s -> {
                 final String[] values = s.split("=");

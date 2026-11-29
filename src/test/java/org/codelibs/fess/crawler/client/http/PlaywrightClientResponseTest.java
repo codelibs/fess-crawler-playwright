@@ -16,6 +16,7 @@
 package org.codelibs.fess.crawler.client.http;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -127,6 +128,47 @@ public class PlaywrightClientResponseTest extends PlainTestCase {
             // "/dl?id=1" has no extension, so this can only come from the suggested filename.
             assertEquals("application/pdf", responseData.getMimeType());
             assertEquals((long) OPAQUE_BYTES.length, responseData.getContentLength());
+        } finally {
+            client.close();
+            server.stop();
+        }
+    }
+
+    /**
+     * Every line of a repeated header reaches the response data, so that an X-Robots-Tag line is not lost,
+     * while a header that holds one value keeps its last line instead of the lines joined with ", ".
+     */
+    @Test
+    @Timeout(60)
+    public void test_execute_repeatedHeaders() throws Exception {
+        final int port = 7660;
+        final Server server = startServer(port, new Handler.Abstract() {
+            @Override
+            public boolean handle(final Request request, final Response response, final Callback callback) throws Exception {
+                response.setStatus(200);
+                response.getHeaders().put(HttpHeader.CONTENT_TYPE, "text/plain;charset=UTF-8");
+                response.getHeaders().add("X-Robots-Tag", "googlebot: noindex");
+                response.getHeaders().add("X-Robots-Tag", "nofollow");
+                response.getHeaders().add(HttpHeader.LAST_MODIFIED, LAST_MODIFIED);
+                response.getHeaders().add(HttpHeader.LAST_MODIFIED, LAST_MODIFIED);
+                response.getHeaders().add(HttpHeader.ETAG, "\"a\"");
+                response.getHeaders().add(HttpHeader.ETAG, "\"b\"");
+                Content.Sink.write(response, true, "ok", callback);
+                return true;
+            }
+        });
+        final PlaywrightClient client = newClient();
+        try {
+            client.init();
+
+            final String url = "http://[::1]:" + port + "/repeated.txt";
+            final ResponseData responseData = client.execute(RequestDataBuilder.newRequestData().get().url(url).build());
+
+            assertEquals(200, responseData.getHttpStatusCode());
+            assertEquals(Arrays.asList("googlebot: noindex", "nofollow"), responseData.getHeaderValues("X-Robots-Tag"));
+            assertEquals("\"b\"", responseData.getMetaDataMap().get("etag"));
+            // two Last-Modified lines joined with ", " could not be parsed
+            assertNotNull(responseData.getLastModified());
         } finally {
             client.close();
             server.stop();
