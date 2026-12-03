@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 import org.codelibs.core.misc.Pair;
 
@@ -144,7 +145,11 @@ public class PlaywrightClientCharsetTest extends PlainTestCase {
      */
     private static String crawlAndDecode(final int port, final String contentType, final String metaTag, final Charset bodyCharset)
             throws Exception {
-        final Server server = startServer(port, contentType, html(metaTag).getBytes(bodyCharset));
+        return crawlAndDecode(port, contentType, html(metaTag).getBytes(bodyCharset));
+    }
+
+    private static String crawlAndDecode(final int port, final String contentType, final byte[] body) throws Exception {
+        final Server server = startServer(port, contentType, body);
         final PlaywrightClient client = newClient();
         try {
             client.setDownloadTimeout(10);
@@ -352,6 +357,91 @@ public class PlaywrightClientCharsetTest extends PlainTestCase {
         assertEquals("UTF-8", encoded.getSecond());
         assertEquals(JAPANESE, paragraphOf(new String(encoded.getFirst(), StandardCharsets.UTF_8)));
         assertDownstreamAgrees(encoded);
+    }
+
+    /**
+     * A page that declares ISO-8859-1 is decoded as windows-1252, so the characters that only the
+     * latter has must be written in it.
+     */
+    @Test
+    public void test_encodeContent_iso88591WithWindowsCharacters() {
+        assertRoundTrip("ISO-8859-1", "caf\u00e9 \u201cquoted\u201d \u2013 \u20ac10 \u0153uvre");
+    }
+
+    /** Characters rendered into a page that declares US-ASCII, which has none of them. */
+    @Test
+    public void test_encodeContent_usAscii() {
+        assertRoundTrip("US-ASCII", "caf\u00e9 \u20ac \u65e5");
+    }
+
+    /** The NEC and IBM extension characters, which windows-31j has and Shift_JIS lacks. */
+    @Test
+    public void test_encodeContent_shiftJisWithWindowsCharacters() {
+        assertRoundTrip("Shift_JIS", "\u2460\u2461\u3231\u9ad9\ufa11\uff5e\uff0d\u2225\uffe2\u2162");
+    }
+
+    /** Characters that Shift_JIS has and windows-31j does not give back. */
+    @Test
+    public void test_encodeContent_shiftJisOnlyCharacters() {
+        assertRoundTrip("Shift_JIS", "\u2014\u2016\u2212\u301c\u00a5\u203e");
+    }
+
+    /** A Hangul syllable of windows-949 that EUC-KR lacks. */
+    @Test
+    public void test_encodeContent_eucKrExtension() {
+        assertRoundTrip("EUC-KR", "\ud55c\uae00 \ub620\ubc29\uac01\ud558");
+    }
+
+    /** A Han character of GB18030 that GB2312 lacks. */
+    @Test
+    public void test_encodeContent_gb2312Extension() {
+        assertRoundTrip("GB2312", "\u4e2d\u6587 \u6731\u9555\u57fa");
+    }
+
+    /**
+     * Characters no charset of the family has are written as numeric character references, one per code
+     * point, so a surrogate pair stays one reference.
+     */
+    @Test
+    public void test_encodeContent_unrepresentableCharacters() {
+        final PlaywrightClient client = new PlaywrightClient();
+        final String content =
+                "<html><head><meta charset=\"Shift_JIS\"></head><body><p>" + JAPANESE + "\ud83d\ude00\u2713</p></body></html>";
+
+        final Pair<byte[], String> encoded = client.encodeContent(content);
+
+        assertEquals("Shift_JIS", encoded.getSecond());
+        assertEquals(JAPANESE + "&#x1f600;&#x2713;", paragraphOf(new String(encoded.getFirst(), Charset.forName("windows-31j"))));
+        assertDownstreamAgrees(encoded);
+    }
+
+    /** The bytes served in windows-1252 under an ISO-8859-1 declaration, rendered by the browser. */
+    @Test
+    @Timeout(120)
+    public void test_metaIso88591_windowsCharacters() throws Exception {
+        final String text = "caf\u00e9 \u201cquoted\u201d \u20ac10";
+        final String page = "<html><head><meta charset=\"ISO-8859-1\"></head><body><p>" + text + "</p></body></html>";
+        assertEquals(text, crawlAndDecode(7645, "text/html", page.getBytes(Charset.forName("windows-1252"))));
+    }
+
+    /**
+     * Encodes a page that declares the charset and shows the text, and asserts the transformer
+     * downstream reads the text back.
+     */
+    private void assertRoundTrip(final String declared, final String text) {
+        final PlaywrightClient client = new PlaywrightClient();
+        final Pair<byte[], String> encoded =
+                client.encodeContent("<html><head><meta charset=\"" + declared + "\"></head><body><p>" + text + "</p></body></html>");
+
+        assertEquals(declared, encoded.getSecond());
+        final ResponseData responseData = new ResponseData();
+        responseData.setCharSet(encoded.getSecond());
+        responseData.setResponseBody(encoded.getFirst());
+        new DownstreamTransformer().update(responseData);
+        final String decoded = paragraphOf(new String(encoded.getFirst(), Charset.forName(responseData.getCharSet())));
+        // no HTML parser runs here, so resolve the references the way one would
+        assertEquals(text,
+                Pattern.compile("&#x([0-9a-f]+);").matcher(decoded).replaceAll(m -> Character.toString(Integer.parseInt(m.group(1), 16))));
     }
 
     /**
