@@ -72,6 +72,7 @@ import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.MaxLengthExceededException;
 import org.codelibs.fess.crawler.exception.RobotsTxtDisallowedException;
 import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
+import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
 import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
 import org.codelibs.fess.crawler.helper.RobotsTxtFetcher;
@@ -1976,13 +1977,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * still read a declaration a browser would not - but a declaration it misreads is misread
      * identically on both sides, and the bytes still round-trip.</p>
      *
-     * <p>A charset the document declares may not be able to represent every character the page renders,
-     * an emoji in a Shift_JIS page for instance, and those characters become {@code ?}. That is a
-     * narrower loss than the entire document decoding as mojibake, which is what the two sides
-     * disagreeing costs.</p>
+     * <p>The transformer decodes a declared charset with the wider one that extends it, windows-1252 for
+     * ISO-8859-1 or windows-31j for Shift_JIS for instance, so the bytes are written in that one while
+     * the declared name stays on them. A character the page renders that it cannot represent, an emoji
+     * in a Shift_JIS page for instance, is written as a numeric character reference.</p>
      *
      * @param content the serialised HTML
-     * @return the bytes to store, and the charset name they are encoded in
+     * @return the bytes to store, and the charset name the document declares for them
      */
     protected Pair<byte[], String> encodeContent(final String content) {
         final byte[] utf8Bytes = content.getBytes(StandardCharsets.UTF_8);
@@ -1993,7 +1994,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
         final Charset charset;
         try {
-            charset = Charset.forName(declared);
+            charset = Charset.forName(TikaExtractor.decodeAs(declared));
         } catch (final Exception e) {
             // The transformer discards a charset name it cannot resolve and reads UTF-8 instead.
             if (logger.isDebugEnabled()) {
@@ -2002,12 +2003,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             return new Pair<>(utf8Bytes, Constants.UTF_8);
         }
 
-        final byte[] bytes = content.getBytes(charset);
+        final byte[] bytes = encodeWithReferences(content, charset);
         if (!declared.equalsIgnoreCase(scanCharset(bytes))) {
             // A charset that spends more bytes per character than UTF-8 can push the declaration past
             // the window, and the transformer would then read these bytes as UTF-8. Neither encoding
             // agrees with it once that happens, so keep UTF-8: those bytes at least match the charset
-            // they are labelled with, and no character is lost to '?'.
+            // they are labelled with.
             if (logger.isDebugEnabled()) {
                 logger.debug("Encoding as {} moved the declaration out of the first {} bytes; storing UTF-8.", declared,
                         CONTENT_CHARSET_SCAN_SIZE);
@@ -2015,6 +2016,32 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             return new Pair<>(utf8Bytes, Constants.UTF_8);
         }
         return new Pair<>(bytes, declared);
+    }
+
+    /**
+     * Encodes serialised HTML, writing each character that does not survive a round trip through the
+     * charset as a numeric character reference.
+     *
+     * @param content the serialised HTML
+     * @param charset the charset to encode with
+     * @return the encoded bytes
+     */
+    protected byte[] encodeWithReferences(final String content, final Charset charset) {
+        final byte[] bytes = content.getBytes(charset);
+        if (content.equals(new String(bytes, charset))) {
+            return bytes;
+        }
+        final StringBuilder buf = new StringBuilder(content.length());
+        content.codePoints().forEach(codePoint -> {
+            final String s = Character.toString(codePoint);
+            // a lone surrogate is not a character, so there is nothing to refer to
+            if (Character.getType(codePoint) == Character.SURROGATE || s.equals(new String(s.getBytes(charset), charset))) {
+                buf.append(s);
+            } else {
+                buf.append("&#x").append(Integer.toHexString(codePoint)).append(';');
+            }
+        });
+        return buf.toString().getBytes(charset);
     }
 
     /**
