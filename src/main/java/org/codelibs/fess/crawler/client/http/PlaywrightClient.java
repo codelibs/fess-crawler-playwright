@@ -20,11 +20,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -318,6 +324,19 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      */
     protected static final String DEFAULT_BROWSER_NAME = "chromium";
 
+    /** The Chromium switch that carries Blink settings. Chromium honours only one of them. */
+    private static final String BLINK_SETTINGS_ARG = "--blink-settings=";
+
+    /** The Blink setting that names the encoding of a page that declares none and that none is detected for. */
+    private static final String DEFAULT_TEXT_ENCODING_SETTING = "defaultTextEncodingName=";
+
+    /** An XML declaration that names an encoding, at the start of a document. */
+    private static final Pattern XML_ENCODING_PATTERN =
+            Pattern.compile("^<\\?xml\\s[^>]*?\\sencoding\\s*=\\s*[\"']([A-Za-z0-9._\\-]+)[\"']");
+
+    /** The character the browser's windows-1252 has for each byte, at the index of that byte. */
+    private static final String WINDOWS_1252_CHARS = createWindows1252Chars();
+
     /**
      * A map of options for Playwright.
      */
@@ -582,6 +601,62 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
+     * Returns the options to launch the browser with.
+     *
+     * <p>Chromium decodes a page that declares no charset with a fallback taken from its locale, usually
+     * windows-1252, and does not detect UTF-8 for a page served over HTTP, so such a page is rendered as
+     * mojibake. Its fallback is therefore made UTF-8, which is also what the crawler assumes for a page
+     * without a declaration; legacy encodings that the browser detects are not affected. Chromium honours
+     * only the last {@code --blink-settings} argument, so the setting is added to a configured one, unless
+     * that one names the fallback encoding itself.</p>
+     *
+     * @return The configured options if there is nothing to add to them, otherwise a copy of them with the setting added.
+     */
+    protected LaunchOptions getEffectiveLaunchOptions() {
+        if (!DEFAULT_BROWSER_NAME.equals(browserName)) {
+            return launchOptions;
+        }
+        final List<String> args = new ArrayList<>();
+        if (launchOptions != null && launchOptions.args != null) {
+            args.addAll(launchOptions.args);
+        }
+        int index = args.size() - 1;
+        while (index >= 0 && !args.get(index).startsWith(BLINK_SETTINGS_ARG)) {
+            index--;
+        }
+        final String setting = DEFAULT_TEXT_ENCODING_SETTING + Constants.UTF_8;
+        if (index < 0) {
+            args.add(BLINK_SETTINGS_ARG + setting);
+        } else if (args.get(index).contains(DEFAULT_TEXT_ENCODING_SETTING)) {
+            return launchOptions;
+        } else {
+            args.set(index, args.get(index) + "," + setting);
+        }
+        // a copy, since the configured object may be shared with a client of another browser
+        final LaunchOptions effective = copyLaunchOptions(launchOptions);
+        effective.args = args;
+        return effective;
+    }
+
+    private static LaunchOptions copyLaunchOptions(final LaunchOptions source) {
+        final LaunchOptions copy = new LaunchOptions();
+        if (source != null) {
+            // every option is a public field, and copying them all keeps up with the ones Playwright adds
+            for (final Field field : LaunchOptions.class.getFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || Modifier.isFinal(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.set(copy, field.get(source));
+                } catch (final IllegalAccessException e) {
+                    throw new CrawlerSystemException("Could not copy the launch option: " + field.getName(), e);
+                }
+            }
+        }
+        return copy;
+    }
+
+    /**
      * Creates a Playwright worker.
      *
      * @return A tuple containing the Playwright instance, browser, browser context, and page.
@@ -608,7 +683,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 logger.debug("Playwright instance created successfully");
             }
 
-            browser = getBrowserType(playwright).launch(launchOptions);
+            browser = getBrowserType(playwright).launch(getEffectiveLaunchOptions());
             if (logger.isDebugEnabled()) {
                 logger.debug("Browser '{}' launched successfully", browserName);
             }
@@ -1542,7 +1617,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             // Check the declared length first: response.body() materialises the whole body in the heap,
             // so for a server that declares an over-limit length there is no reason to fetch it at all.
             checkDeclaredContentLength(headers, url);
-            final byte[] body = response.body();
+            final byte[] body = restoreResponseBody(page, headers.get("content-type"), response.body());
             final byte[] responseBody = getMimeTypeHelper().map(mimeTypeHelper -> {
                 final String filename = getFilename(url);
                 try (final InputStream in = new ByteArrayInputStream(body)) {
@@ -2060,6 +2135,136 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final String head = new String(bytes, 0, Math.min(bytes.length, CONTENT_CHARSET_SCAN_SIZE), StandardCharsets.ISO_8859_1);
         final Matcher matcher = CONTENT_CHARSET_PATTERN.matcher(head);
         return matcher.find() ? matcher.group(1) : null;
+    }
+
+    /**
+     * Returns the bytes the server sent, when {@code body} is the browser's re-decoding of them.
+     *
+     * <p>For some text resources Chromium and WebKit do not return the received bytes from
+     * {@link Response#body()} but their own decoding of them, encoded as UTF-8: Chromium reads a text
+     * resource whose {@code Content-Type} names no charset as windows-1252, and both apply the encoding
+     * an XML declaration names. The bytes are recovered by encoding that text back, which needs no
+     * second request. Whether a body was re-decoded cannot be told from the body itself, so a candidate
+     * is only accepted when it has exactly the decompressed size the browser recorded for the response.
+     * A text the browser could not decode without loss therefore stays as it is.</p>
+     *
+     * <p>Only text and XML types are looked at, and HTML is left alone: its content is taken from the
+     * rendered page.</p>
+     *
+     * @param page The page that loaded the response.
+     * @param contentType The {@code Content-Type} of the response, may be {@code null}.
+     * @param body The body the browser returned.
+     * @return The received bytes if they can be recovered, otherwise {@code body}.
+     */
+    protected byte[] restoreResponseBody(final Page page, final String contentType, final byte[] body) {
+        if (!isRedecodable(contentType)) {
+            return body;
+        }
+        final String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
+        } catch (final CharacterCodingException e) {
+            return body;
+        }
+        final List<byte[]> candidates = new ArrayList<>(2);
+        final Matcher matcher = XML_ENCODING_PATTERN.matcher(text);
+        if (matcher.find()) {
+            encodeStrictly(text, matcher.group(1)).ifPresent(candidates::add);
+        }
+        if (getContentTypeCharset(contentType) == null) {
+            encodeAsWindows1252(text).ifPresent(candidates::add);
+        }
+        // such as plain ASCII, which reads the same either way
+        candidates.removeIf(candidate -> Arrays.equals(candidate, body));
+        if (candidates.isEmpty()) {
+            return body;
+        }
+        final long receivedSize = getDecodedBodySize(page);
+        if (receivedSize == body.length) {
+            return body;
+        }
+        return candidates.stream().filter(candidate -> candidate.length == receivedSize).findFirst().orElse(body);
+    }
+
+    /**
+     * Tells whether a body of this type can be the browser's re-decoding worth recovering. It is not for
+     * HTML, whose content is taken from the rendered page, nor for a type that is neither text nor XML,
+     * which is spared the decoding of what may well be a large binary.
+     *
+     * @param contentType The {@code Content-Type} of the response, may be {@code null}.
+     * @return Whether to look for the received bytes.
+     */
+    private static boolean isRedecodable(final String contentType) {
+        if (contentType == null) {
+            return true;
+        }
+        final String mediaType = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+        return !"text/html".equals(mediaType) && (mediaType.startsWith("text/") || mediaType.contains("xml"));
+    }
+
+    /**
+     * Returns the size of the document the page loaded, after decompression, which is a figure the
+     * {@code Content-Length} header and the transfer size do not give for a compressed response.
+     *
+     * @param page The page.
+     * @return The size in bytes, or -1 if the browser does not tell.
+     */
+    private long getDecodedBodySize(final Page page) {
+        try {
+            final Object size = page.evaluate("() => performance.getEntriesByType('navigation')[0]?.decodedBodySize");
+            return size instanceof final Number number ? number.longValue() : -1;
+        } catch (final PlaywrightException e) {
+            if (logger.isDebugEnabled()) {
+                logger.debug("Could not get the size of the loaded document.", e);
+            }
+            return -1;
+        }
+    }
+
+    private static Optional<byte[]> encodeStrictly(final String text, final String charsetName) {
+        try {
+            final ByteBuffer buffer = Charset.forName(TikaExtractor.decodeAs(charsetName)).newEncoder().encode(CharBuffer.wrap(text));
+            final byte[] bytes = new byte[buffer.remaining()];
+            buffer.get(bytes);
+            return Optional.of(bytes);
+        } catch (final CharacterCodingException | IllegalArgumentException | UnsupportedOperationException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Encodes text as the browser's windows-1252.
+     *
+     * @param text The text.
+     * @return The bytes, or empty if the text has a character no byte stands for.
+     */
+    private static Optional<byte[]> encodeAsWindows1252(final String text) {
+        final byte[] bytes = new byte[text.length()];
+        for (int i = 0; i < bytes.length; i++) {
+            final char c = text.charAt(i);
+            // the byte and the character have the same number everywhere but in 0x80 to 0x9f
+            final int value = c < 0x80 || c >= 0xa0 && c <= 0xff ? c : WINDOWS_1252_CHARS.indexOf(c, 0x80);
+            if (value < 0) {
+                return Optional.empty();
+            }
+            bytes[i] = (byte) value;
+        }
+        return Optional.of(bytes);
+    }
+
+    private static String createWindows1252Chars() {
+        final byte[] bytes = new byte[256];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) i;
+        }
+        final char[] chars = new String(bytes, Charset.forName("windows-1252")).toCharArray();
+        for (int i = 0; i < chars.length; i++) {
+            // the browser maps the five bytes Java leaves undefined to the C1 control of the same number
+            if (chars[i] == '\ufffd') {
+                chars[i] = (char) i;
+            }
+        }
+        return new String(chars);
     }
 
     /**

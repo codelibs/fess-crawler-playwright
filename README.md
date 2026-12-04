@@ -144,6 +144,19 @@ client.setDownloadTimeout(15); // 15 seconds
 client.setCloseTimeout(15);    // 15 seconds
 ```
 
+### Character Encoding
+
+Chromium is launched with `--blink-settings=defaultTextEncodingName=UTF-8`, so a page that declares no
+charset and that the browser cannot detect one for is read as UTF-8. Legacy encodings the browser
+detects, such as Shift_JIS or EUC-JP, are not affected, but a very short UTF-8 page may still be
+detected as another encoding. A `--blink-settings` argument in the launch options gets this setting
+added to it; to choose another fallback, name `defaultTextEncodingName` there. Firefox and WebKit are
+launched as configured.
+
+Where the browser returns its own decoding of a text resource instead of the bytes it received, the
+client recovers those bytes without requesting the resource again. WebKit cannot decode a non-UTF-8
+text resource without a declared charset losslessly, so such a resource stays damaged there.
+
 ### Authentication Setup
 
 ```java
