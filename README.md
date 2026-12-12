@@ -15,7 +15,7 @@ A Playwright-based web crawler component for [Fess](https://fess.codelibs.org/) 
 - **SSL Flexibility**: Option to ignore SSL certificate validation for testing
 - **File Downloads**: Handles various content types including PDF, images, documents
 - **Resource Management**: Efficient browser context sharing and cleanup
-- **robots.txt**: `Disallow`, `Allow`, `Sitemap`, `Crawl-delay`, `Request-rate` and `Visit-time` are honoured, the same as the HTTP clients: the rules are resolved by fess-crawler's `RobotsTxtHelper`, so a crawl behaves the same whichever client it is routed to. A URL outside the `Visit-time` (UTC) is skipped without being fetched and without being recorded as a failure
+- **robots.txt**: `Disallow`, `Allow`, `Sitemap`, `Crawl-delay`, `Request-rate` and `Visit-time` are honoured, the same as the HTTP clients: the rules are resolved by fess-crawler's `RobotsTxtHelper`, so a crawl behaves the same whichever client it is routed to. The browser follows a redirect by itself, so the URL it was led to is checked as well, and its page is not indexed if it is disallowed. A URL outside the `Visit-time` (UTC) is skipped without being fetched and without being recorded as a failure
 - **Configurable Rendering States**: Control when to extract content (load, DOMContentLoaded, networkidle)
 
 ## Technology Stack
