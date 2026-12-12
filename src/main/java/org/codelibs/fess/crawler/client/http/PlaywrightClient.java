@@ -1340,6 +1340,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     logger.debug("The page navigated itself from {} to {}", UserInfoUtil.removeUserInfo(response.url()),
                             UserInfoUtil.removeUserInfo(loaded.url()));
                 }
+                // Such a navigation may turn out to be a download. Its response has no body to read, and
+                // the file is where the page sent the browser, so index that.
+                final Download download = downloadRef.get();
+                if (loaded != response && download != null && download.url().equals(loaded.url())) {
+                    return createResponseData(page, request, loaded, download);
+                }
                 return createResponseData(page, request, loaded, null);
             } catch (final ChildUrlsException | MaxLengthExceededException e) {
                 // the page was loaded and then refused, so there is nothing wrong with it
