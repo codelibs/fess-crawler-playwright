@@ -76,9 +76,9 @@ import org.codelibs.fess.crawler.exception.ChildUrlsException;
 import org.codelibs.fess.crawler.exception.CrawlerSystemException;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.MaxLengthExceededException;
-import org.codelibs.fess.crawler.exception.RobotsTxtVisitTimeException;
 import org.codelibs.fess.crawler.exception.RobotsTxtDisallowedException;
 import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
+import org.codelibs.fess.crawler.exception.RobotsTxtVisitTimeException;
 import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
 import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
@@ -1349,8 +1349,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     return createResponseData(page, request, loaded, download);
                 }
                 return createResponseData(page, request, loaded, null);
-            } catch (final ChildUrlsException | MaxLengthExceededException | RobotsTxtUnavailableException
-                    | RobotsTxtVisitTimeException e) {
+            } catch (final ChildUrlsException | MaxLengthExceededException e) {
                 // the page was loaded and then refused, so there is nothing wrong with it
                 throw e;
             } catch (final RuntimeException | Error e) {
@@ -1940,16 +1939,20 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * requested URL has been checked. The page has been requested by then, but it is not returned: it is left
      * out like a redirect to a URL out of the crawl, since the requested URL itself is allowed.
      *
+     * <p>A robots.txt that cannot be read, or one that does not allow a visit at this time, is treated the same
+     * way. The crawler would otherwise take it for the robots.txt of the requested URL and queue that URL
+     * again, to be requested and redirected over and over while the other site is backed off.</p>
+     *
      * @param requestedUrl The requested URL.
      * @param url The URL of the response.
      * @param browserContext The context to fetch robots.txt with.
-     * @throws ChildUrlsException If robots.txt does not allow the URL.
+     * @throws ChildUrlsException If robots.txt does not allow the URL, or cannot tell whether it does.
      */
     protected void checkRedirectTargetRobotsTxt(final String requestedUrl, final String url, final BrowserContext browserContext) {
         try {
             processRobotsTxt(url, browserContext);
-        } catch (final RobotsTxtDisallowedException e) {
-            logger.info("robots.txt does not allow {}, which {} led to.", url, requestedUrl);
+        } catch (final RobotsTxtDisallowedException | RobotsTxtUnavailableException | RobotsTxtVisitTimeException e) {
+            logger.info("robots.txt does not allow {}, which {} led to.", url, requestedUrl, e);
             throw new ChildUrlsException(Collections.emptySet(), "#robotsTxtDisallowed");
         }
     }
