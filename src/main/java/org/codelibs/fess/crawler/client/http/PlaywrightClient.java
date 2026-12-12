@@ -143,14 +143,17 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     private static final Logger logger = LogManager.getLogger(PlaywrightClient.class);
 
     /**
-     * Guards {@link #init()} (JVM-wide, across every instance) and, nested inside a {@code Page}
+     * Guards {@link #init()} (JVM-wide, across every instance) and, nested inside a worker
      * monitor, the shared-worker reference-count decrement in {@link #close()}.
      *
-     * <p><b>Lock-ordering invariant: a {@code Page} monitor (see {@link #close()}/{@link #execute(RequestData)})
+     * <p><b>Lock-ordering invariant: a worker monitor (see {@link #close()}/{@link #execute(RequestData)})
      * is always acquired before this lock, never after.</b> {@link #init()} holds only this lock for
-     * its entire body and never synchronizes on a {@code Page}; keep it that way - acquiring this lock
-     * first and then a {@code Page} monitor anywhere would create the reverse ordering and a real
+     * its entire body and never synchronizes on a worker; keep it that way - acquiring this lock
+     * first and then a worker monitor anywhere would create the reverse ordering and a real
      * deadlock risk with {@link #close()}.</p>
+     *
+     * <p>The monitor of a worker is the tuple that holds it, not its {@code Page}, because a page that a
+     * request has left unusable is replaced while the monitor is held.</p>
      */
     private static final Object INITIALIZATION_LOCK = new Object();
 
@@ -163,6 +166,11 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * Reference count for SHARED_WORKER. Tracks how many clients are using the shared worker.
      */
     private static final AtomicInteger SHARED_WORKER_REF_COUNT = new AtomicInteger(0);
+
+    /**
+     * The client that created SHARED_WORKER, whose settings a page of that worker is set up with.
+     */
+    private static volatile PlaywrightClient SHARED_WORKER_OWNER = null;
 
     /**
      * The key to specify a shared client.
@@ -404,7 +412,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     /**
      * Flag indicating whether this instance has been closed.
-     * Checked as the first statement inside execute()'s {@code synchronized (page)} block so that
+     * Checked as the first statement inside execute()'s {@code synchronized (currentWorker)} block so that
      * a thread already in-flight inside execute() (or one that is about to enter its monitor) can
      * never observe a page/context/browser that close() has torn down out from under it.
      */
@@ -413,7 +421,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     /**
      * Idempotency latch for {@link #close()}: atomically flipped from {@code false} to {@code true} by
      * the first thread that enters {@code close()}, as that method's very first action - before it
-     * touches {@link #worker}, any {@code Page} monitor, or {@link #INITIALIZATION_LOCK}.
+     * touches {@link #worker}, any worker monitor, or {@link #INITIALIZATION_LOCK}.
      *
      * <p>Guards against a concurrent {@code close()}-vs-{@code close()} race on a single instance: if
      * two threads call {@code close()} simultaneously, both could otherwise pass the plain
@@ -445,8 +453,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     @Override
     public void init() {
-        // Holds only INITIALIZATION_LOCK for this entire method - never nest a `synchronized(page)`
-        // (or any Page monitor) inside it. See the lock-ordering invariant documented on
+        // Holds only INITIALIZATION_LOCK for this entire method - never nest a `synchronized(worker)`
+        // (or any worker monitor) inside it. See the lock-ordering invariant documented on
         // INITIALIZATION_LOCK's declaration.
         synchronized (INITIALIZATION_LOCK) {
             if (worker != null) {
@@ -485,6 +493,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                         logger.debug("Creating a shared Playwright worker...");
                     }
                     SHARED_WORKER = createPlaywrightWorker();
+                    SHARED_WORKER_OWNER = this;
                 } else {
                     // This client is not the one that built the worker, so nothing it configured for the
                     // browser was read. Name those settings, or the crawl silently runs under the
@@ -508,8 +517,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
             // This instance now holds a live (not-yet-closed) worker/page: a prior close() (if any)
             // no longer applies. Once a thread has captured a page reference and entered execute()'s
-            // synchronized(page) block, the volatile `closed` check there is reliable against a
-            // concurrent close() (see close()'s synchronized(pageRef)). execute() additionally captures
+            // synchronized(currentWorker) block, the volatile `closed` check there is reliable against a
+            // concurrent close() (see close()'s synchronized(workerRef)). execute() additionally captures
             // the volatile `worker` field into a single local before dereferencing it, so a close()
             // that nulls the field in the window after execute()'s initial `worker == null` check
             // surfaces as this class's own "already closed" CrawlerSystemException rather than a raw
@@ -696,15 +705,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             if (logger.isDebugEnabled()) {
                 logger.debug("Creating new page in browser context");
             }
-            page = browserContext.newPage();
-            // A renderer crash leaves the page permanently unusable, and without this the only symptom
-            // is every later request failing with an opaque Playwright error. Log it where it happens.
-            page.onCrash(crashedPage -> logger.warn(
-                    "The Playwright page crashed while loading {}. "
-                            + "The browser must be recreated before this client can be used again.",
-                    UserInfoUtil.removeUserInfo(crashedPage.url())));
-            applyTimeouts(page);
-            applyResourceBlocking(page);
+            page = createPage(browserContext);
 
             if (logger.isDebugEnabled()) {
                 logger.debug("Playwright worker created successfully");
@@ -719,6 +720,46 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         }
 
         return new Tuple4<>(playwright, browser, browserContext, page);
+    }
+
+    /**
+     * Opens the page that requests are made with, and sets it up with the timeouts and the resource
+     * blocking of this client. A page left unusable is replaced by another one opened here, so this is
+     * where a subclass sets up the page.
+     *
+     * @param browserContext The browser context.
+     * @return The page.
+     */
+    protected Page createPage(final BrowserContext browserContext) {
+        final Page page = browserContext.newPage();
+        // A renderer crash leaves the page permanently unusable. Log it where it happens; the request
+        // that was running fails, and execute() then replaces the page.
+        page.onCrash(crashedPage -> logger.warn("The Playwright page crashed while loading {}.",
+                UserInfoUtil.removeUserInfo(crashedPage.url())));
+        applyTimeouts(page);
+        applyResourceBlocking(page);
+        return page;
+    }
+
+    /**
+     * Replaces the page of a worker with a new one of the same browser context, so that cookies and
+     * authentication are kept.
+     *
+     * <p>A page whose renderer crashed, or which keeps navigating itself (a reload or redirect loop),
+     * cannot be reset: every later navigation on it fails. The caller holds the monitor of the worker.</p>
+     *
+     * @param currentWorker The worker.
+     */
+    protected void replacePage(final Tuple4<Playwright, Browser, BrowserContext, Page> currentWorker) {
+        final Page brokenPage = currentWorker.getValue4();
+        final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
+        try {
+            currentWorker.setValue4(owner.createPage(currentWorker.getValue3()));
+        } catch (final Exception e) {
+            logger.warn("Could not replace a page.", e);
+            return;
+        }
+        closeQuietly("Page", brokenPage, Page::close);
     }
 
     /**
@@ -907,7 +948,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * Closes the Playwright worker held by this instance (or decrements the shared-worker
      * reference count and closes the shared worker once no client references remain).
      *
-     * <p>This method synchronizes on the same {@code Page} monitor as {@link #execute(RequestData)},
+     * <p>This method synchronizes on the same worker monitor as {@link #execute(RequestData)},
      * so it blocks until any in-flight {@code execute()} on this instance's page has finished before
      * tearing resources down. That wait has no timeout of its own; it is bounded only by whatever
      * navigation, load-state, content-wait and download timeouts are effectively in force for the
@@ -917,7 +958,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      */
     @Override
     public void close() {
-        // Idempotency guard - the very first action, before touching worker, any Page monitor, or
+        // Idempotency guard - the very first action, before touching worker, any worker monitor, or
         // INITIALIZATION_LOCK. If another thread already began closing this instance, return
         // immediately as a no-op: that thread tears down exactly once (single-threaded from here) and
         // already waits for any in-flight execute(); a second concurrent close() has no useful work to
@@ -938,23 +979,23 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         }
 
         final boolean isSharedWorker = usingSharedWorker;
-        // Capture the same Page instance that execute() synchronizes on, before any teardown,
+        // Capture the same worker instance that execute() synchronizes on, before any teardown,
         // so close() contends on that exact monitor instead of racing an in-flight execute().
-        final Page pageRef = worker.getValue4();
+        final Tuple4<Playwright, Browser, BrowserContext, Page> workerRef = worker;
 
         if (logger.isDebugEnabled()) {
             logger.debug("Initiating Playwright worker cleanup (shared: {})", isSharedWorker);
         }
 
         try {
-            synchronized (pageRef) {
+            synchronized (workerRef) {
                 // Mark this instance closed before/alongside teardown so that any thread that is
-                // currently inside, or next enters, execute()'s synchronized(page) block on this
+                // currently inside, or next enters, execute()'s synchronized(currentWorker) block on this
                 // same monitor observes it immediately.
                 closed = true;
 
                 if (isSharedWorker) {
-                    // Page monitor (pageRef, held above) THEN INITIALIZATION_LOCK - never the reverse
+                    // Worker monitor (workerRef, held above) THEN INITIALIZATION_LOCK - never the reverse
                     // order. See the lock-ordering invariant documented on INITIALIZATION_LOCK's
                     // declaration; do not hoist this out to acquire INITIALIZATION_LOCK first.
                     synchronized (INITIALIZATION_LOCK) {
@@ -969,6 +1010,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                             }
                             close(worker.getValue1(), worker.getValue2(), worker.getValue3(), worker.getValue4());
                             SHARED_WORKER = null;
+                            SHARED_WORKER_OWNER = null;
                             SHARED_WORKER_REF_COUNT.set(0);
                         } else {
                             if (logger.isDebugEnabled()) {
@@ -1152,7 +1194,6 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         // Before the page is fetched, the same point in the request where the HTTP clients read it.
         processRobotsTxt(url, currentWorker.getValue3());
 
-        final Page page = currentWorker.getValue4();
         final AtomicReference<Response> responseRef = new AtomicReference<>();
         final AtomicReference<Download> downloadRef = new AtomicReference<>();
 
@@ -1164,14 +1205,16 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         // describe the redirect instead of the resource the browser actually fetched. Restricting the
         // handler to navigation requests on the main frame keeps subresources (images, scripts, XHR)
         // from clobbering it in return.
-        final Consumer<Response> responseHandler = response -> {
-            if (response.request().isNavigationRequest() && response.frame() == page.mainFrame()) {
-                responseRef.set(response);
-            }
-        };
         final Consumer<Download> downloadHandler = download -> downloadRef.compareAndSet(null, download);
 
-        synchronized (page) {
+        synchronized (currentWorker) {
+            // Read under the monitor: the previous request may have replaced the page.
+            final Page page = currentWorker.getValue4();
+            final Consumer<Response> responseHandler = response -> {
+                if (response.request().isNavigationRequest() && response.frame() == page.mainFrame()) {
+                    responseRef.set(response);
+                }
+            };
             if (closed) {
                 throw new CrawlerSystemException("PlaywrightClient has already been closed. URL: " + url);
             }
@@ -1185,9 +1228,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             }
 
             if (logger.isDebugEnabled()) {
-                logger.debug("Acquired page lock for URL: {}", url);
+                logger.debug("Acquired worker lock for URL: {}", url);
             }
 
+            boolean failed = false;
             try {
                 page.onResponse(responseHandler);
                 page.onDownload(downloadHandler);
@@ -1298,6 +1342,14 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                             UserInfoUtil.removeUserInfo(loaded.url()));
                 }
                 return createResponseData(page, request, loaded, null);
+            } catch (final ChildUrlsException | MaxLengthExceededException e) {
+                // the page was loaded and then refused, so there is nothing wrong with it
+                throw e;
+            } catch (final RuntimeException | Error e) {
+                // A failed request can leave the page in any state, such as with a reload or redirect loop
+                // that still has a navigation to come, so it is not used again.
+                failed = true;
+                throw e;
             } finally {
                 // Clean up event handlers to prevent memory leaks
                 page.offResponse(responseHandler);
@@ -1306,8 +1358,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 if (logger.isDebugEnabled()) {
                     logger.debug("Resetting page to about:blank");
                 }
-                resetPage(page);
-                closeExtraPages(page);
+                if (failed || !resetPage(page)) {
+                    replacePage(currentWorker);
+                }
+                closeExtraPages(currentWorker.getValue4());
             }
         }
     }
@@ -1440,7 +1494,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final long startTime = System.currentTimeMillis();
         // Playwright reads a timeout of exactly 0 as "no timeout at all", so passing a non-positive
         // maxWaitMillis straight through would wait forever rather than not wait at all. That is not a
-        // wait anyone can escape: it happens while execute() holds the page's monitor, so the crawl and
+        // wait anyone can escape: it happens while execute() holds the monitor of the worker, so the crawl and
         // close() both block on it for good. Treat "do not wait" as exactly that, and let the caller
         // report the miss - which is what a zero timeout did before this wait became Playwright-native.
         if (maxWaitMillis > 0L) {
@@ -1486,8 +1540,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * Resets the page.
      *
      * @param page The page.
+     * @return {@code false} if the page could not be reset.
      */
-    protected void resetPage(final Page page) {
+    protected boolean resetPage(final Page page) {
         try {
             if (logger.isDebugEnabled()) {
                 logger.debug("Resetting page to blank state");
@@ -1497,8 +1552,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             if (logger.isDebugEnabled()) {
                 logger.debug("Page reset completed successfully");
             }
+            return true;
         } catch (final Exception e) {
             logger.warn("Could not reset a page.", e);
+            return false;
         }
     }
 
@@ -1518,7 +1575,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * in use can be caught by this. The context has exactly one page of its own - {@code newPage()} is
      * called once, when the worker is created - and a shared worker does not change that: every client
      * using it holds the very same {@code Page} instance, and {@link #execute(RequestData)} calls this
-     * while holding that page's monitor, so no other client can be mid-request on it.</p>
+     * while holding the monitor of the worker, so no other client can be mid-request on it.</p>
      *
      * <p>Deliberately not narrowed to {@link Page#opener()}: a popup opened by a popup reports the popup
      * as its opener, so filtering on it would leak exactly the pages that nest. (It would not buy
