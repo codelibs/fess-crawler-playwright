@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -98,6 +100,7 @@ import com.microsoft.playwright.BrowserType.LaunchOptions;
 import com.microsoft.playwright.Download;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.Request;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.TimeoutError;
@@ -167,6 +170,16 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * Reference count for SHARED_WORKER. Tracks how many clients are using the shared worker.
      */
     private static final AtomicInteger SHARED_WORKER_REF_COUNT = new AtomicInteger(0);
+
+    /**
+     * How many times one request may navigate the page to the same URL: as many as a browser follows redirects.
+     */
+    private static final int MAX_NAVIGATIONS_PER_URL = 20;
+
+    /**
+     * How long a page that was stopped from loading itself again is given to finish the load it had started.
+     */
+    private static final int RELOAD_SETTLE_MILLIS = 500;
 
     /**
      * The client that created SHARED_WORKER, whose settings a page of that worker is set up with.
@@ -764,6 +777,83 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
+     * Stops a page that keeps loading itself, such as by {@code <meta http-equiv="refresh" content="0">} or by a
+     * script, which would otherwise be requested over and over for as long as the request lasts. Once a URL has
+     * been navigated to {@link #MAX_NAVIGATIONS_PER_URL} times, further navigations to it are aborted, so the
+     * document that is there stays. One instance watches the page for one request.
+     */
+    protected static class ReloadLoopBreaker implements Consumer<Request> {
+
+        private final Page page;
+
+        private final Map<String, Integer> navigationCounts = new HashMap<>();
+
+        private final Set<String> abortedUrls = new HashSet<>();
+
+        private final Predicate<String> isAborted = abortedUrls::contains;
+
+        /**
+         * Constructs an instance for a page.
+         *
+         * @param page The page.
+         */
+        public ReloadLoopBreaker(final Page page) {
+            this.page = page;
+        }
+
+        @Override
+        public void accept(final Request request) {
+            // the steps of an HTTP redirect are limited by the browser itself
+            if (!request.isNavigationRequest() || request.redirectedFrom() != null || request.frame() != page.mainFrame()) {
+                return;
+            }
+            final String url = request.url();
+            if (navigationCounts.merge(url, 1, Integer::sum) == MAX_NAVIGATIONS_PER_URL) {
+                logger.warn("{} keeps being loaded again. It is not loaded any more.", UserInfoUtil.removeUserInfo(url));
+                abort(url);
+            }
+        }
+
+        /**
+         * Called before the content of the page is read. A page that has loaded itself again may do so while it is
+         * being read, which takes the content away, so it is stopped from doing it once more, and a load that was
+         * already on its way is given the time to arrive.
+         */
+        public void hold() {
+            navigationCounts.forEach((url, count) -> {
+                if (count > 1) {
+                    abort(url);
+                }
+            });
+            if (!abortedUrls.isEmpty()) {
+                page.waitForTimeout(RELOAD_SETTLE_MILLIS);
+            }
+        }
+
+        private void abort(final String url) {
+            final boolean isRouted = !abortedUrls.isEmpty();
+            if (abortedUrls.add(url) && !isRouted) {
+                // only now: intercepting requests has a cost that a page which behaves should not pay
+                page.route(isAborted, route -> route.abort("aborted"));
+            }
+        }
+
+        /**
+         * Removes the interception, if there is any.
+         */
+        public void remove() {
+            if (abortedUrls.isEmpty()) {
+                return;
+            }
+            try {
+                page.unroute(isAborted);
+            } catch (final PlaywrightException e) {
+                logger.debug("Could not remove a route from a page.", e);
+            }
+        }
+    }
+
+    /**
      * Rejects a URL that carries a user name and password in front of the host ({@code http://user:password@host/}).
      *
      * <p>The default HTTP client (HC5) refuses such a URL before sending a request; the HC4 client
@@ -1232,8 +1322,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 logger.debug("Acquired worker lock for URL: {}", url);
             }
 
+            final ReloadLoopBreaker reloadLoopBreaker = new ReloadLoopBreaker(page);
             boolean failed = false;
             try {
+                page.onRequest(reloadLoopBreaker);
                 page.onResponse(responseHandler);
                 page.onDownload(downloadHandler);
 
@@ -1333,6 +1425,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 if (logger.isDebugEnabled()) {
                     logger.debug("Loaded: Base URL: {}, Response URL: {}", url, UserInfoUtil.removeUserInfo(response.url()));
                 }
+                reloadLoopBreaker.hold();
+
                 // navigate() returns the response of the document it started with. When that document
                 // navigates itself away (location.replace, <meta http-equiv="refresh">) the body of that
                 // response can no longer be read, and the page the browser ended up on is the one to
@@ -1359,6 +1453,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 throw e;
             } finally {
                 // Clean up event handlers to prevent memory leaks
+                page.offRequest(reloadLoopBreaker);
+                reloadLoopBreaker.remove();
                 page.offResponse(responseHandler);
                 page.offDownload(downloadHandler);
 
