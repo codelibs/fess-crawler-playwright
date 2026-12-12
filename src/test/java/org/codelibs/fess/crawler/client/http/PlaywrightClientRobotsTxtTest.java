@@ -318,6 +318,37 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
     }
 
     /**
+     * robots.txt of the site a redirect leads to cannot be read: the requested URL is left out. Raising it as
+     * the failure of the requested URL would have that URL requested again, and its redirect with it.
+     */
+    @Test
+    @Timeout(60)
+    public void test_execute_redirectToSiteWithUnavailableRobotsTxt() throws Exception {
+        final int port = freePort();
+        final int targetPort = freePort();
+        final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
+        final Server target = startSite(targetPort, Map.of("/robots.txt", status(503)), new ArrayList<>());
+        try {
+            final Map<String, Route> routes =
+                    Map.of("/robots.txt", status(404), "/moved", redirect("http://[::1]:" + targetPort + "/page.html"));
+
+            crawl(port, routes, new HashMap<>(), new RecordingUrlFilter(), requestedPaths, (client, baseUrl, crawlerContext) -> {
+                // the second time, robots.txt of the other site is not requested again: it is backed off
+                for (int i = 0; i < 2; i++) {
+                    try {
+                        get(client, baseUrl + "/moved");
+                        fail();
+                    } catch (final ChildUrlsException e) {
+                        assertTrue(e.getChildUrlList().isEmpty());
+                    }
+                }
+            });
+        } finally {
+            target.stop();
+        }
+    }
+
+    /**
      * A robots.txt with only Allow lines restricts nothing. It used to become a crawl-wide include,
      * which kept the crawl out of every other path of every other site.
      */
