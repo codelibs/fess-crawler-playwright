@@ -1952,7 +1952,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         try {
             processRobotsTxt(url, browserContext);
         } catch (final RobotsTxtDisallowedException | RobotsTxtUnavailableException | RobotsTxtVisitTimeException e) {
-            logger.info("robots.txt does not allow {}, which {} led to.", url, requestedUrl, e);
+            logger.info("robots.txt keeps {} out, which {} led to: {}", url, requestedUrl, e.getClass().getSimpleName());
             throw new ChildUrlsException(Collections.emptySet(), "#robotsTxtDisallowed");
         }
     }
