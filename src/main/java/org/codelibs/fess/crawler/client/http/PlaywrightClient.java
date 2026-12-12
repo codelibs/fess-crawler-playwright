@@ -76,6 +76,7 @@ import org.codelibs.fess.crawler.exception.ChildUrlsException;
 import org.codelibs.fess.crawler.exception.CrawlerSystemException;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.MaxLengthExceededException;
+import org.codelibs.fess.crawler.exception.RobotsTxtVisitTimeException;
 import org.codelibs.fess.crawler.exception.RobotsTxtDisallowedException;
 import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
 import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
@@ -1348,7 +1349,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     return createResponseData(page, request, loaded, download);
                 }
                 return createResponseData(page, request, loaded, null);
-            } catch (final ChildUrlsException | MaxLengthExceededException e) {
+            } catch (final ChildUrlsException | MaxLengthExceededException | RobotsTxtUnavailableException
+                    | RobotsTxtVisitTimeException e) {
                 // the page was loaded and then refused, so there is nothing wrong with it
                 throw e;
             } catch (final RuntimeException | Error e) {
@@ -1641,6 +1643,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     throw new ChildUrlsException(Collections.emptySet(), "#crawledUrlNotTarget");
                 }
             }
+            checkRedirectTargetRobotsTxt(originalUrl, url, page.context());
             logger.info("Crawled URL: {} -> {}", originalUrl, url);
         }
 
@@ -1930,6 +1933,25 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final String userAgent = getInitParameter(HcHttpClient.USER_AGENT_PROPERTY, null, String.class);
         robotsTxtHelper.checkRobotsTxt(crawlerContext, url, userAgent, robotsTxtUrl -> fetchRobotsTxt(robotsTxtUrl, browserContext),
                 policy);
+    }
+
+    /**
+     * Applies robots.txt to the URL that the browser was led to. It follows a redirect by itself, so only the
+     * requested URL has been checked. The page has been requested by then, but it is not returned: it is left
+     * out like a redirect to a URL out of the crawl, since the requested URL itself is allowed.
+     *
+     * @param requestedUrl The requested URL.
+     * @param url The URL of the response.
+     * @param browserContext The context to fetch robots.txt with.
+     * @throws ChildUrlsException If robots.txt does not allow the URL.
+     */
+    protected void checkRedirectTargetRobotsTxt(final String requestedUrl, final String url, final BrowserContext browserContext) {
+        try {
+            processRobotsTxt(url, browserContext);
+        } catch (final RobotsTxtDisallowedException e) {
+            logger.info("robots.txt does not allow {}, which {} led to.", url, requestedUrl);
+            throw new ChildUrlsException(Collections.emptySet(), "#robotsTxtDisallowed");
+        }
     }
 
     /**

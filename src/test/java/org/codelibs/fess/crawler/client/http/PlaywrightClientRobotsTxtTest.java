@@ -32,6 +32,7 @@ import org.codelibs.fess.crawler.CrawlerContext;
 import org.codelibs.fess.crawler.entity.HostState;
 import org.codelibs.fess.crawler.builder.RequestDataBuilder;
 import org.codelibs.fess.crawler.entity.ResponseData;
+import org.codelibs.fess.crawler.exception.ChildUrlsException;
 import org.codelibs.fess.crawler.exception.RobotsTxtDisallowedException;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
@@ -291,6 +292,29 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
 
         assertTrue(requestedPaths.contains("/secret/public/page.html"));
         assertFalse(requestedPaths.contains("/secret/private.html"));
+    }
+
+    /**
+     * The browser follows a redirect by itself, so the URL it leads to is checked too: the response of a
+     * disallowed one is not returned.
+     */
+    @Test
+    @Timeout(60)
+    public void test_execute_redirectIntoDisallowedPathIsNotReturned() throws Exception {
+        final int port = freePort();
+        final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
+        final Map<String, Route> routes = Map.of("/robots.txt", text("User-agent: *\nDisallow: /secret/\n"), "/moved",
+                redirect("/secret/page.html"), "/moved-open", redirect("/open/page.html"));
+
+        crawl(port, routes, new HashMap<>(), new RecordingUrlFilter(), requestedPaths, (client, baseUrl, crawlerContext) -> {
+            try {
+                get(client, baseUrl + "/moved");
+                fail();
+            } catch (final ChildUrlsException e) {
+                assertTrue(e.getChildUrlList().isEmpty());
+            }
+            assertEquals(baseUrl + "/open/page.html", get(client, baseUrl + "/moved-open").getUrl());
+        });
     }
 
     /**
