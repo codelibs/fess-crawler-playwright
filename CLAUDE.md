@@ -127,6 +127,7 @@ Tests run with JUnit 5 parallel execution: 4 threads, concurrent at class level,
 ### Thread Safety
 - Page access synchronized on the worker (`synchronized(currentWorker) { ... }`)
 - A page that a failed request leaves behind (crash, reload or redirect loop) is replaced with a new one
+- A page that keeps loading itself is stopped after 20 navigations to the same URL in one request
 - Shared worker uses `volatile` and lock for initialization
 
 ### Resource Management
