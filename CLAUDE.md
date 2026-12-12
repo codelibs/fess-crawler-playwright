@@ -125,7 +125,8 @@ Test content in `src/test/resources/docroot/`: HTML (index, menu, form, home, co
 Tests run with JUnit 5 parallel execution: 4 threads, concurrent at class level, same-thread within each class. Configured in `pom.xml` via `maven-surefire-plugin`.
 
 ### Thread Safety
-- Page access synchronized with `synchronized(page) { ... }`
+- Page access synchronized on the worker (`synchronized(currentWorker) { ... }`)
+- A page that a failed request leaves behind (crash, reload or redirect loop) is replaced with a new one
 - Shared worker uses `volatile` and lock for initialization
 
 ### Resource Management
