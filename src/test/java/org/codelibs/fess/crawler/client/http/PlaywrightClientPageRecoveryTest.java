@@ -114,6 +114,34 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
         }
     }
 
+    @Test
+    @Timeout(60)
+    public void test_execute_downloadStartedByScript() throws Exception {
+        assertDownloaded("/script-download");
+    }
+
+    @Test
+    @Timeout(60)
+    public void test_execute_downloadStartedByMetaRefresh() throws Exception {
+        assertDownloaded("/meta-download");
+    }
+
+    private void assertDownloaded(final String pagePath) throws Exception {
+        final Server server = startServer();
+        final PlaywrightClient client = newClient(false);
+        try {
+            client.init();
+            try (ResponseData responseData = client.execute(RequestDataBuilder.newRequestData().get().url(url(server, pagePath)).build())) {
+                assertEquals(url(server, "/file"), responseData.getUrl());
+                assertEquals("FILE CONTENT", new String(InputStreamUtil.getBytes(responseData.getResponseBody()), StandardCharsets.UTF_8));
+            }
+            assertContent(client, server, "/page");
+        } finally {
+            client.close();
+            server.stop();
+        }
+    }
+
     private void assertNextRequestSucceeds(final String loopPath) throws Exception {
         final Server server = startServer();
         final PlaywrightClient client = newClient(false);
@@ -180,7 +208,18 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
         server.setHandler(new Handler.Abstract() {
             @Override
             public boolean handle(final Request request, final Response response, final Callback callback) throws Exception {
+                if ("/file".equals(request.getHttpURI().getPath())) {
+                    response.setStatus(200);
+                    response.getHeaders().put(HttpHeader.CONTENT_TYPE, "text/plain");
+                    response.getHeaders().put(HttpHeader.CONTENT_DISPOSITION, "attachment; filename=\"file.txt\"");
+                    Content.Sink.write(response, true, "FILE CONTENT", callback);
+                    return true;
+                }
                 final String script = switch (request.getHttpURI().getPath()) {
+                // after the load event, but before the network has been idle for long enough
+                case "/script-download" -> "setTimeout(function() { location.href = '/file'; }, 100);";
+                case "/meta-download" -> "var m = document.createElement('meta'); m.httpEquiv = 'refresh';"
+                        + " m.content = '0;url=/file'; document.head.appendChild(m);";
                 case "/reload" -> "location.reload();";
                 case "/loop-a" -> "location.replace('/loop-b');";
                 case "/loop-b" -> "location.replace('/loop-a');";
