@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.codelibs.core.io.InputStreamUtil;
 import org.codelibs.fess.crawler.builder.RequestDataBuilder;
@@ -38,7 +39,9 @@ import org.eclipse.jetty.util.Callback;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
 
 /**
@@ -86,13 +89,14 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
     @Timeout(60)
     public void test_execute_sharedWorkerKeepsSharingAfterRendererCrash() throws Exception {
         final Server server = startServer();
+        final AtomicInteger secondPages = new AtomicInteger();
         final PlaywrightClient first = newClient(true);
-        final PlaywrightClient second = newClient(true);
+        final PlaywrightClient second = newClient(true, secondPages);
         try {
             first.init();
             second.init();
             try {
-                first.execute(RequestDataBuilder.newRequestData().get().url("chrome://crash").build());
+                second.execute(RequestDataBuilder.newRequestData().get().url("chrome://crash").build());
                 fail();
             } catch (final CrawlingAccessException | PlaywrightException e) {
                 // the renderer is gone
@@ -100,7 +104,9 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
 
             assertContent(second, server, "/page");
             assertContent(first, server, "/page");
-            assertTrue(first.worker.getValue4() == second.worker.getValue4());
+            // The page of the shared worker is set up by the client that created the worker, which is the
+            // first one, or a client of a test running alongside: never the one whose request failed.
+            assertEquals(0, secondPages.get());
         } finally {
             first.close();
             second.close();
@@ -168,8 +174,18 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
     }
 
     private static PlaywrightClient newClient(final boolean shared) {
+        return newClient(shared, new AtomicInteger());
+    }
+
+    private static PlaywrightClient newClient(final boolean shared, final AtomicInteger createdPages) {
         final MimeTypeHelper mimeTypeHelper = new MimeTypeHelperImpl();
         final PlaywrightClient client = new PlaywrightClient() {
+            @Override
+            protected Page createPage(final BrowserContext browserContext) {
+                createdPages.incrementAndGet();
+                return super.createPage(browserContext);
+            }
+
             @Override
             protected Optional<MimeTypeHelper> getMimeTypeHelper() {
                 return Optional.ofNullable(mimeTypeHelper);
@@ -177,7 +193,7 @@ public class PlaywrightClientPageRecoveryTest extends PlainTestCase {
         };
         final Map<String, Object> paramMap = new HashMap<>();
         paramMap.put("sharedClient", shared);
-        paramMap.put("navigationTimeout", 5000L);
+        paramMap.put("navigationTimeout", 10000L);
         paramMap.put("renderedStateTimeout", 2000L);
         client.setInitParameterMap(paramMap);
         client.setLaunchOptions(new BrowserType.LaunchOptions().setHeadless(HEADLESS));

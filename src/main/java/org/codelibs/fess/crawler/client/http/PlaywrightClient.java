@@ -724,7 +724,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     /**
      * Opens the page that requests are made with, and sets it up with the timeouts and the resource
-     * blocking of this client.
+     * blocking of this client. A page left unusable is replaced by another one opened here, so this is
+     * where a subclass sets up the page.
      *
      * @param browserContext The browser context.
      * @return The page.
@@ -1351,6 +1352,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 // the page was loaded and then refused, so there is nothing wrong with it
                 throw e;
             } catch (final RuntimeException | Error e) {
+                // A failed request can leave the page in any state, such as with a reload or redirect loop
+                // that still has a navigation to come, so it is not used again.
                 failed = true;
                 throw e;
             } finally {
