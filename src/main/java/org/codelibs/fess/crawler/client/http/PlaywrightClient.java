@@ -792,6 +792,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
         private final Predicate<String> isAborted = abortedUrls::contains;
 
+        private boolean isRouted;
+
         /**
          * Constructs an instance for a page.
          *
@@ -831,18 +833,35 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         }
 
         private void abort(final String url) {
-            final boolean isRouted = !abortedUrls.isEmpty();
-            if (abortedUrls.add(url) && !isRouted) {
-                // only now: intercepting requests has a cost that a page which behaves should not pay
+            abortedUrls.add(url);
+            // only now: intercepting requests has a cost that a page which behaves should not pay
+            intercept();
+        }
+
+        /**
+         * Intercepts the requests of the page from now on, instead of only once a URL has to be aborted.
+         */
+        public void intercept() {
+            if (!isRouted) {
+                isRouted = true;
                 page.route(isAborted, route -> route.abort("aborted"));
             }
+        }
+
+        /**
+         * Returns whether the page has been stopped from loading a URL again.
+         *
+         * @return {@code true} if a URL is aborted.
+         */
+        public boolean isStopping() {
+            return !abortedUrls.isEmpty();
         }
 
         /**
          * Removes the interception, if there is any.
          */
         public void remove() {
-            if (abortedUrls.isEmpty()) {
+            if (!isRouted) {
                 return;
             }
             try {
@@ -850,6 +869,18 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             } catch (final PlaywrightException e) {
                 logger.debug("Could not remove a route from a page.", e);
             }
+        }
+    }
+
+    /**
+     * The content of a page that had to be stopped from loading itself could not be read.
+     */
+    private static class UnreportedDocumentException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        UnreportedDocumentException(final PlaywrightException cause) {
+            super(cause);
         }
     }
 
@@ -1254,6 +1285,23 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     @Override
     public ResponseData execute(final RequestData request) {
+        try {
+            return execute(request, false);
+        } catch (final UnreportedDocumentException e) {
+            logger.debug("Loading the page again, with its requests intercepted from the start: {}",
+                    UserInfoUtil.removeUserInfo(request.getUrl()), e);
+            return execute(request, true);
+        }
+    }
+
+    /**
+     * Loads the URL of a request in the page of the worker.
+     *
+     * @param request The request data.
+     * @param interceptFromStart Whether the requests of the page are intercepted before it is loaded.
+     * @return The response data.
+     */
+    private ResponseData execute(final RequestData request, final boolean interceptFromStart) {
         rejectUserInfo(request.getUrl());
         if (worker == null) {
             if (closed) {
@@ -1328,6 +1376,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 page.onRequest(reloadLoopBreaker);
                 page.onResponse(responseHandler);
                 page.onDownload(downloadHandler);
+                if (interceptFromStart) {
+                    reloadLoopBreaker.intercept();
+                }
 
                 if (logger.isDebugEnabled()) {
                     logger.debug("Download handler registered for potential file downloads");
@@ -1442,7 +1493,17 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 if (loaded != response && download != null && download.url().equals(loaded.url())) {
                     return createResponseData(page, request, loaded, download);
                 }
-                return createResponseData(page, request, loaded, null);
+                try {
+                    return createResponseData(page, request, loaded, null);
+                } catch (final PlaywrightException e) {
+                    // Interception that begins while the page is loading itself misses the requests already
+                    // made. Playwright reports neither them nor their responses, so if the page ended up on
+                    // one of those documents, the response held here is of one that is gone.
+                    if (!interceptFromStart && reloadLoopBreaker.isStopping()) {
+                        throw new UnreportedDocumentException(e);
+                    }
+                    throw e;
+                }
             } catch (final ChildUrlsException | MaxLengthExceededException e) {
                 // the page was loaded and then refused, so there is nothing wrong with it
                 throw e;

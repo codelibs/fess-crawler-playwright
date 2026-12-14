@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.codelibs.core.io.InputStreamUtil;
+import org.codelibs.core.lang.ThreadUtil;
 import org.codelibs.fess.crawler.builder.RequestDataBuilder;
 import org.codelibs.fess.crawler.entity.ResponseData;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
@@ -39,7 +40,9 @@ import org.eclipse.jetty.util.Callback;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
 
 /**
@@ -63,6 +66,29 @@ public class PlaywrightClientReloadLoopTest extends PlainTestCase {
                 assertContains(body(responseData), "CONTENT");
             }
             assertTrue(requests.get() < MAX_EXPECTED_REQUESTS);
+        } finally {
+            client.close();
+            server.stop();
+        }
+    }
+
+    /**
+     * A client that is slow to react, as on a busy machine, stops the page while it is loading itself at full
+     * speed. The documents the browser has requested by then are not all reported to the client, and the one
+     * the page ends up on may be among them. It depends on timing, so the page is loaded several times.
+     */
+    @Test
+    @Timeout(180)
+    public void test_execute_metaRefreshToItself_stoppedLate() throws Exception {
+        final Server server = startServer(new AtomicInteger());
+        final PlaywrightClient client = newClient(10L);
+        try {
+            client.init();
+            for (int i = 0; i < 15; i++) {
+                try (ResponseData responseData = get(client, server, "/refresh")) {
+                    assertContains(body(responseData), "CONTENT");
+                }
+            }
         } finally {
             client.close();
             server.stop();
@@ -133,11 +159,25 @@ public class PlaywrightClientReloadLoopTest extends PlainTestCase {
     }
 
     private static PlaywrightClient newClient() {
+        return newClient(0L);
+    }
+
+    private static PlaywrightClient newClient(final long requestEventDelay) {
         final MimeTypeHelper mimeTypeHelper = new MimeTypeHelperImpl();
         final PlaywrightClient client = new PlaywrightClient() {
             @Override
             protected Optional<MimeTypeHelper> getMimeTypeHelper() {
                 return Optional.ofNullable(mimeTypeHelper);
+            }
+
+            @Override
+            protected Page createPage(final BrowserContext browserContext) {
+                final Page page = super.createPage(browserContext);
+                if (requestEventDelay > 0L) {
+                    // registered before the listeners of a request, so it holds those back as well
+                    page.onRequest(request -> ThreadUtil.sleep(requestEventDelay));
+                }
+                return page;
             }
         };
         final Map<String, Object> paramMap = new HashMap<>();
