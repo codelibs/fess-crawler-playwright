@@ -9,12 +9,12 @@ A Playwright-based web crawler component for [Fess](https://fess.codelibs.org/) 
 ## Key Features
 
 - **Multi-browser Support**: Compatible with Chromium, Firefox, and WebKit browsers
-- **JavaScript Rendering**: Full support for SPAs and JavaScript-heavy websites
-- **Authentication Integration**: Seamless integration with Fess's authentication system
+- **JavaScript Rendering**: Pages are rendered in a browser before indexing, so content built by JavaScript in SPAs and other sites can be crawled
+- **Authentication Integration**: Works with Fess's web authentication settings
 - **Proxy Configuration**: Built-in proxy support with bypass patterns
 - **SSL Flexibility**: Option to ignore SSL certificate validation for testing
 - **File Downloads**: Handles various content types including PDF, images, documents
-- **Resource Management**: Efficient browser context sharing and cleanup
+- **Resource Management**: Optional browser sharing between clients, and cleanup with a timeout
 - **robots.txt**: `Disallow`, `Allow`, `Sitemap`, `Crawl-delay`, `Request-rate` and `Visit-time` are honoured, the same as the HTTP clients: the rules are resolved by fess-crawler's `RobotsTxtHelper`, so a crawl behaves the same whichever client it is routed to. The browser follows a redirect by itself, so the URL it was led to is checked as well, and its page is not indexed if it is disallowed. A URL outside the `Visit-time` (UTC) is skipped without being fetched and without being recorded as a failure
 - **Configurable Rendering States**: Control when to extract content (load, DOMContentLoaded, networkidle)
 
@@ -22,7 +22,7 @@ A Playwright-based web crawler component for [Fess](https://fess.codelibs.org/) 
 
 - **Java**: 21+
 - **Maven**: 3.x
-- **Microsoft Playwright**: Latest version for browser automation
+- **Microsoft Playwright**: Browser automation
 - **Fess Crawler**: Core crawler framework
 - **Apache Commons Pool**: Connection pooling
 - **OpenSearch**: Search engine integration (provided scope)
@@ -91,11 +91,23 @@ mvn clean package
 ### Basic Usage
 
 ```java
+import java.util.Optional;
+
 import org.codelibs.fess.crawler.client.http.PlaywrightClient;
 import org.codelibs.fess.crawler.client.http.PlaywrightClientCreator;
+import org.codelibs.fess.crawler.helper.MimeTypeHelper;
+import org.codelibs.fess.crawler.helper.impl.MimeTypeHelperImpl;
+
+// Outside the crawler's DI container there is no MimeTypeHelper to look up, so supply one
+MimeTypeHelper mimeTypeHelper = new MimeTypeHelperImpl();
 
 // Create and configure the client
-PlaywrightClient client = new PlaywrightClient();
+PlaywrightClient client = new PlaywrightClient() {
+    @Override
+    protected Optional<MimeTypeHelper> getMimeTypeHelper() {
+        return Optional.of(mimeTypeHelper);
+    }
+};
 client.setBrowserName("chromium"); // or "firefox", "webkit"
 client.init();
 
@@ -110,15 +122,29 @@ ResponseData responseData = client.execute(requestData);
 
 ### Maven Dependency
 
-Add to your `pom.xml`:
+Releases are published to the CodeLibs Maven repository rather than Maven Central. Add to your `pom.xml`:
+
+```xml
+<repositories>
+    <repository>
+        <id>codelibs.org</id>
+        <name>CodeLibs Repository</name>
+        <url>https://maven.codelibs.org/release/</url>
+    </repository>
+</repositories>
+```
 
 ```xml
 <dependency>
     <groupId>org.codelibs.fess</groupId>
     <artifactId>fess-crawler-playwright</artifactId>
-    <version>15.2.0-SNAPSHOT</version>
+    <version>15.10.0</version>
 </dependency>
 ```
+
+The artifact does not bring the Node.js binary that runs the Playwright driver. Outside Fess, point the
+`PLAYWRIGHT_NODEJS_PATH` environment variable at a Node.js binary, or add
+`com.microsoft.playwright:driver-bundle:1.65.2` as well.
 
 ## Configuration
 
@@ -172,21 +198,20 @@ client.setNewContextOptions(contextOptions);
 ### Proxy Configuration
 
 ```java
-// Set proxy through system properties
-System.setProperty("http.proxyHost", "proxy.example.com");
-System.setProperty("http.proxyPort", "8080");
-System.setProperty("fess.crawler.playwright.proxy.bypass", "*.local,127.0.0.1");
-
-// Or configure directly
-client.addOption("proxyHost", "proxy.example.com");
-client.addOption("proxyPort", "8080");
+// Proxy settings are init parameters: set them before client.init().
+// The call replaces the whole map, so pass all init parameters in one map.
+client.setInitParameterMap(Map.of(
+    "proxyHost", "proxy.example.com",
+    "proxyPort", "8080",
+    "proxyBypass", "*.local,127.0.0.1"));
 ```
 
 ### SSL Configuration
 
 ```java
-// Ignore SSL certificate errors for testing
-client.addOption("ignoreHttpsErrors", "true");
+// Ignore SSL certificate errors for testing (set before client.init()).
+// This is an init parameter too: put it in the same map as any proxy settings.
+client.setInitParameterMap(Map.of("ignoreHttpsErrors", "true"));
 ```
 
 ## Common Use Cases
@@ -194,8 +219,7 @@ client.addOption("ignoreHttpsErrors", "true");
 ### Crawling Single Page Applications (SPAs)
 
 ```java
-PlaywrightClient client = new PlaywrightClient();
-client.setBrowserName("chromium");
+// client: created as in Basic Usage, before init()
 client.setRenderedState(LoadState.NETWORKIDLE); // Wait for network to be idle
 client.init();
 
@@ -205,7 +229,7 @@ RequestData requestData = RequestDataBuilder.newRequestData()
     .build();
 
 ResponseData responseData = client.execute(requestData);
-String content = new String(responseData.getResponseBody(), responseData.getCharSet());
+String content = new String(responseData.getResponseBody().readAllBytes(), responseData.getCharSet());
 ```
 
 ### What a Dynamic Page Gives the Crawler
@@ -232,8 +256,7 @@ links in that DOM. This is how common dynamic-page patterns come out:
 ### Handling File Downloads
 
 ```java
-PlaywrightClient client = new PlaywrightClient();
-client.setBrowserName("chromium");
+// client: created as in Basic Usage, before init()
 client.setDownloadTimeout(30); // 30 seconds for large files
 client.init();
 
@@ -257,7 +280,7 @@ src/
 │   ├── PlaywrightClient.java        # Main crawler client implementation
 │   └── PlaywrightClientCreator.java # Factory for creating client instances
 ├── main/resources/crawler/
-│   └── client++.xml                 # Spring configuration
+│   └── client++.xml                 # LastaDi component definitions
 └── test/
     ├── java/org/codelibs/fess/crawler/client/http/
     │   ├── PlaywrightClientTest.java         # Basic functionality tests
@@ -287,7 +310,7 @@ mvn net.revelc.code.formatter:formatter-maven-plugin:format
 
 ### Running Tests
 
-The test suite includes comprehensive tests for:
+The test suite covers:
 
 - **Basic functionality**: HTML, PDF, image crawling
 - **Authentication**: Integration with Fess auth system
@@ -365,8 +388,8 @@ npx playwright install --with-deps
 
 **SSL certificate errors**
 ```java
-// For testing only - ignore SSL errors
-client.addOption("ignoreHttpsErrors", "true");
+// For testing only - ignore SSL errors (set before client.init(); replaces other init parameters)
+client.setInitParameterMap(Map.of("ignoreHttpsErrors", "true"));
 ```
 
 **Memory issues with large sites**
@@ -401,7 +424,7 @@ client.setNewContextOptions(contextOptions);
 ### Code Standards
 
 - Follow existing code formatting (enforced by formatter-maven-plugin)
-- Add comprehensive tests for new features
+- Add tests for new features
 - Update documentation for public APIs
 - Ensure all tests pass before submitting PR
 
