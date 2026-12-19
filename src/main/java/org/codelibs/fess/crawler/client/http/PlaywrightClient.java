@@ -1822,6 +1822,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         headers.forEach(responseData::addMetaData);
         // every line of a repeated header, such as two X-Robots-Tag lines
         headerLines.forEach(header -> responseData.addHeader(header.name, header.value));
+        responseData.setFileName(getResourceFileName(download, url, headers));
 
         if (logger.isDebugEnabled()) {
             logger.debug("Response headers count: {}", headers.size());
@@ -2016,6 +2017,23 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             return suggestedFilename;
         }
         return getFilename(url);
+    }
+
+    /**
+     * Gets the file name of the resource: for a download the one that the browser derived, and for a page the one
+     * that Content-Disposition declares. Either falls back to that of the URL.
+     *
+     * @param download The download, or null if the resource is a page.
+     * @param url The URL the resource was fetched from.
+     * @param headers The response headers, keyed by lower-case name.
+     * @return The file name, or null if the resource has none.
+     */
+    protected String getResourceFileName(final Download download, final String url, final Map<String, String> headers) {
+        if (download == null) {
+            return getHttpFileName(headers.get("content-disposition"), url);
+        }
+        final String suggestedFilename = download.suggestedFilename();
+        return StringUtil.isNotBlank(suggestedFilename) ? suggestedFilename : getFileNameFromUrl(url);
     }
 
     /**
