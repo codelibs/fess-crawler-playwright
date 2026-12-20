@@ -38,6 +38,7 @@ import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
 import org.codelibs.fess.crawler.exception.RobotsTxtVisitTimeException;
 import org.codelibs.fess.crawler.filter.UrlFilter;
+import org.codelibs.fess.crawler.helper.ContentLengthHelper;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
 import org.codelibs.fess.crawler.helper.RobotsTxtHelper;
 import org.codelibs.fess.crawler.helper.impl.MimeTypeHelperImpl;
@@ -194,11 +195,21 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
     }
 
     private static PlaywrightClient newClient(final Map<String, Object> paramMap, final RobotsTxtHelper robotsTxtHelper) {
+        return newClient(paramMap, robotsTxtHelper, null);
+    }
+
+    private static PlaywrightClient newClient(final Map<String, Object> paramMap, final RobotsTxtHelper robotsTxtHelper,
+            final ContentLengthHelper contentLengthHelper) {
         final MimeTypeHelper mimeTypeHelper = new MimeTypeHelperImpl();
         final PlaywrightClient client = new PlaywrightClient() {
             @Override
             protected Optional<MimeTypeHelper> getMimeTypeHelper() {
                 return Optional.of(mimeTypeHelper);
+            }
+
+            @Override
+            protected Optional<ContentLengthHelper> getContentLengthHelper() {
+                return Optional.ofNullable(contentLengthHelper);
             }
 
             @Override
@@ -222,10 +233,16 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
     /** Runs {@code action} against a site serving {@code routes}, inside a crawl context. */
     private static void crawl(final int port, final Map<String, Route> routes, final Map<String, Object> paramMap,
             final RecordingUrlFilter urlFilter, final List<String> requestedPaths, final CrawlAction action) throws Exception {
+        crawl(port, routes, paramMap, null, urlFilter, requestedPaths, action);
+    }
+
+    private static void crawl(final int port, final Map<String, Route> routes, final Map<String, Object> paramMap,
+            final ContentLengthHelper contentLengthHelper, final RecordingUrlFilter urlFilter, final List<String> requestedPaths,
+            final CrawlAction action) throws Exception {
         final Server server = startSite(port, routes, requestedPaths);
         final CrawlerContext crawlerContext = new CrawlerContext();
         crawlerContext.setUrlFilter(urlFilter);
-        final PlaywrightClient client = newClient(paramMap, new RobotsTxtHelper());
+        final PlaywrightClient client = newClient(paramMap, new RobotsTxtHelper(), contentLengthHelper);
         try {
             client.init();
             CrawlingParameterUtil.setCrawlerContext(crawlerContext);
@@ -531,6 +548,42 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
 
         assertTrue(requestedPaths.contains("/robots.txt"));
         assertTrue(requestedPaths.contains("/secret/page.html"));
+    }
+
+    /**
+     * robots.txt is bounded by the limit of text/plain, as the HTTP clients do. One over it is ignored, which
+     * allows the site, whereas one under it is obeyed.
+     */
+    @Test
+    @Timeout(60)
+    public void test_execute_robotsTxtOverLimitOfTextPlainIsIgnored() throws Exception {
+        final ContentLengthHelper contentLengthHelper = new ContentLengthHelper();
+        contentLengthHelper.setDefaultMaxLength(100000L);
+        contentLengthHelper.addMaxLength("text/plain", 1024L);
+        final StringBuilder robotsTxt = new StringBuilder("User-agent: *\nDisallow: /secret/\n");
+        while (robotsTxt.length() < 4096) {
+            robotsTxt.append("# padding to push the file over the limit\n");
+        }
+
+        final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
+        crawl(freePort(), Map.of("/robots.txt", chunkedText(robotsTxt.toString())), new HashMap<>(), contentLengthHelper,
+                new RecordingUrlFilter(), requestedPaths, (client, baseUrl, crawlerContext) -> {
+                    assertEquals(200, get(client, baseUrl + "/secret/page.html").getHttpStatusCode());
+                });
+        assertTrue(requestedPaths.contains("/secret/page.html"));
+
+        // under the limit
+        final List<String> disallowedPaths = Collections.synchronizedList(new ArrayList<>());
+        crawl(freePort(), robotsTxt("User-agent: *\nDisallow: /secret/\n"), new HashMap<>(), contentLengthHelper, new RecordingUrlFilter(),
+                disallowedPaths, (client, baseUrl, crawlerContext) -> {
+                    try {
+                        get(client, baseUrl + "/secret/page.html");
+                        fail();
+                    } catch (final RobotsTxtDisallowedException e) {
+                        // expected
+                    }
+                });
+        assertFalse(disallowedPaths.contains("/secret/page.html"));
     }
 
     /**

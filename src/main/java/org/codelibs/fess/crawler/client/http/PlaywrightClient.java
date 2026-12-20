@@ -83,6 +83,7 @@ import org.codelibs.fess.crawler.exception.RobotsTxtUnavailableException;
 import org.codelibs.fess.crawler.exception.RobotsTxtVisitTimeException;
 import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
 import org.codelibs.fess.crawler.filter.UrlFilter;
+import org.codelibs.fess.crawler.helper.ContentLengthHelper;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
 import org.codelibs.fess.crawler.helper.RobotsTxtFetcher;
 import org.codelibs.fess.crawler.helper.RobotsTxtHelper;
@@ -1823,6 +1824,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         // every line of a repeated header, such as two X-Robots-Tag lines
         headerLines.forEach(header -> responseData.addHeader(header.name, header.value));
         responseData.setFileName(getResourceFileName(url, headers));
+        // what the HTTP clients check before they read the body: the limit of the type the response declares
+        final long declaredLimit = getContentLengthLimit(getDeclaredMimeType(headers));
 
         if (logger.isDebugEnabled()) {
             logger.debug("Response headers count: {}", headers.size());
@@ -1836,7 +1839,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             responseData.setContentLength(getDeclaredContentLength(headers));
             responseData.setResponseBody(new byte[0]);
             responseData.setMimeType(getContentType(response));
-        } else if (download == null && isDeclaredContentLengthSkipped(headers)) {
+        } else if (download == null && isDeclaredContentLengthSkipped(headers, declaredLimit)) {
             // the content is not wanted, so it is not fetched either
             responseData.setContentLength(getDeclaredContentLength(headers));
             responseData.setResponseBody(new byte[0]);
@@ -1844,7 +1847,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         } else if (download == null) {
             // Check the declared length first: response.body() materialises the whole body in the heap,
             // so for a server that declares an over-limit length there is no reason to fetch it at all.
-            checkDeclaredContentLength(headers, url);
+            checkDeclaredContentLength(headers, url, declaredLimit);
             final byte[] body = restoreResponseBody(page, headers.get("content-type"), response.body());
             final byte[] responseBody = getMimeTypeHelper().map(mimeTypeHelper -> {
                 final String filename = getFilename(url);
@@ -1919,10 +1922,11 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     responseData.getMimeType());
         }
 
-        // maxContentLength was read by AbstractCrawlerClient.init() but never enforced here, so this
-        // client indexed content the rest of the crawler would have rejected.
+        // The limits were read by AbstractCrawlerClient.init() and the ContentLengthHelper but never enforced
+        // here, so this client indexed content the rest of the crawler would have rejected. The type is the
+        // one the content turned out to have, as for the HTTP clients.
         try {
-            checkMaxContentLength(responseData);
+            checkContentLength(responseData, getContentLengthLimit(responseData.getMimeType()), responseData.getUrl());
             if (responseData.isOverMaxContentLength() && Method.HEAD != request.getMethod()) {
                 // skipContentOverMaxLength: the resource is returned without its content
                 responseData.setResponseBody(new byte[0]);
@@ -1980,38 +1984,71 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
-     * Tells whether the response declares a length over {@code maxContentLength} and the resource is to be
-     * returned without its content.
+     * Gets the MIME type that the response declares, as far as it tells what the content is.
+     * {@code application/octet-stream} says nothing about it, since the type that the content is found to have
+     * is the one whose limit applies.
      *
-     * @param headers The response headers.
-     * @return true if the body is not to be fetched.
+     * @param headers The response headers, keyed by lower-case name.
+     * @return The MIME type without parameters, or null if the response declares none that tells the content.
      */
-    protected boolean isDeclaredContentLengthSkipped(final Map<String, String> headers) {
-        return skipContentOverMaxLength && maxContentLength != null && getDeclaredContentLength(headers) > maxContentLength.longValue();
+    protected String getDeclaredMimeType(final Map<String, String> headers) {
+        final String contentType = headers.get("content-type");
+        if (StringUtil.isBlank(contentType)) {
+            return null;
+        }
+        final String mimeType = contentType.split(";")[0].trim();
+        return mimeType.isEmpty() || APPLICATION_OCTET_STREAM.equalsIgnoreCase(mimeType) ? null : mimeType;
     }
 
     /**
-     * Fails before the body is fetched when the response declares a length over {@code maxContentLength}.
+     * Gets the length over which a resource is too long: the smaller of {@code maxContentLength} and the limit
+     * that the ContentLengthHelper has for the MIME type. While the type is not known the largest limit of any
+     * type is used, so that a resource is never refused for a limit lower than that of the type it turns out to be.
+     *
+     * @param mimeType The MIME type, or null if it is not known.
+     * @return The limit in bytes, or Long.MAX_VALUE if there is none.
+     */
+    protected long getContentLengthLimit(final String mimeType) {
+        long limit = maxContentLength != null ? maxContentLength.longValue() : Long.MAX_VALUE;
+        final Optional<ContentLengthHelper> contentLengthHelper = getContentLengthHelper();
+        if (contentLengthHelper.isPresent()) {
+            limit = Math.min(limit, StringUtil.isBlank(mimeType) ? contentLengthHelper.get().getMaxLength()
+                    : contentLengthHelper.get().getMaxLength(mimeType));
+        }
+        return limit;
+    }
+
+    /**
+     * Tells whether the response declares a length over the limit and the resource is to be returned without its
+     * content.
+     *
+     * @param headers The response headers.
+     * @param limit The limit in bytes.
+     * @return true if the body is not to be fetched.
+     */
+    protected boolean isDeclaredContentLengthSkipped(final Map<String, String> headers, final long limit) {
+        return skipContentOverMaxLength && getDeclaredContentLength(headers) > limit;
+    }
+
+    /**
+     * Fails before the body is fetched when the response declares a length over the limit.
      *
      * @param headers The response headers.
      * @param url The URL, for the failure message.
+     * @param limit The limit in bytes.
      */
-    protected void checkDeclaredContentLength(final Map<String, String> headers, final String url) {
-        if (maxContentLength == null) {
-            return;
-        }
+    protected void checkDeclaredContentLength(final Map<String, String> headers, final String url, final long limit) {
         final String contentLength = headers.get("content-length");
         if (StringUtil.isBlank(contentLength)) {
             return;
         }
         try {
             final long declaredLength = Long.parseLong(contentLength.trim());
-            if (declaredLength > maxContentLength.longValue()) {
-                throw new MaxLengthExceededException("The content length (" + declaredLength + " byte) is over "
-                        + maxContentLength.longValue() + " byte. The url is " + url);
+            if (declaredLength > limit) {
+                throw createMaxLengthExceededException(declaredLength, limit, url);
             }
         } catch (final NumberFormatException e) {
-            // A malformed header is not something to fail on: checkMaxContentLength() still bounds the
+            // A malformed header is not something to fail on: checkContentLength() still bounds the
             // content once the actual length is known.
             if (logger.isDebugEnabled()) {
                 logger.debug("Could not parse the content-length header '{}' of {}", contentLength, url);
@@ -2059,6 +2096,19 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      */
     protected Optional<MimeTypeHelper> getMimeTypeHelper() {
         return Optional.ofNullable(crawlerContainer.getComponent("mimeTypeHelper"));
+    }
+
+    /**
+     * Gets the ContentLengthHelper, which holds the maximum content length of each MIME type.
+     *
+     * @return The ContentLengthHelper, empty when there is no container to ask.
+     */
+    protected Optional<ContentLengthHelper> getContentLengthHelper() {
+        // A client built directly rather than through the container has no limit but maxContentLength.
+        if (crawlerContainer == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(crawlerContainer.getComponent("contentLengthHelper"));
     }
 
     /**
@@ -2156,14 +2206,14 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * {@link RobotsTxtHelper} to follow and count.</p>
      *
      * <p>The body of a 2xx response is bounded like a page, since it comes from whatever host the crawl
-     * reached: a declared length over {@code maxContentLength} fails before the body is read, and a body
-     * without one fails once it turns out longer - the browser hands the body over whole, so there is no
-     * earlier point to stop it.</p>
+     * reached: a declared length over the limit of {@code text/plain} (see {@link #getContentLengthLimit(String)})
+     * fails before the body is read, and a body without one fails once it turns out longer - the browser hands
+     * the body over whole, so there is no earlier point to stop it.</p>
      *
      * @param robotsTxtUrl The robots.txt URL.
      * @param browserContext The context to fetch it with.
      * @return The response.
-     * @throws MaxLengthExceededException If the body is longer than {@code maxContentLength}.
+     * @throws MaxLengthExceededException If the body is longer than the limit.
      */
     protected RobotsTxtResponse fetchRobotsTxt(final String robotsTxtUrl, final BrowserContext browserContext) {
         final APIResponse response = browserContext.request().get(robotsTxtUrl, RequestOptions.create().setMaxRedirects(0));
@@ -2173,11 +2223,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             byte[] body = null;
             String charset = null;
             if (statusCode >= 200 && statusCode < 300) {
-                checkDeclaredContentLength(headers, robotsTxtUrl);
+                // the limit of text/plain, as the HTTP clients apply it to robots.txt
+                final long limit = getContentLengthLimit("text/plain");
+                checkDeclaredContentLength(headers, robotsTxtUrl, limit);
                 body = response.body();
-                if (maxContentLength != null && body != null && body.length > maxContentLength.longValue()) {
-                    throw new MaxLengthExceededException("The content length (" + body.length + " byte) is over "
-                            + maxContentLength.longValue() + " byte. The url is " + robotsTxtUrl);
+                if (body != null && body.length > limit) {
+                    throw createMaxLengthExceededException(body.length, limit, robotsTxtUrl);
                 }
                 charset = getContentTypeCharset(headers.get("content-type"));
             }
