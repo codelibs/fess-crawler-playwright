@@ -1822,7 +1822,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         headers.forEach(responseData::addMetaData);
         // every line of a repeated header, such as two X-Robots-Tag lines
         headerLines.forEach(header -> responseData.addHeader(header.name, header.value));
-        responseData.setFileName(getResourceFileName(download, url, headers));
+        responseData.setFileName(getResourceFileName(url, headers));
 
         if (logger.isDebugEnabled()) {
             logger.debug("Response headers count: {}", headers.size());
@@ -1833,6 +1833,11 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 logger.debug("Error status code {}, returning empty response body", statusCode);
             }
             // The body is not kept, but the size the server declared for it is what a failure URL records.
+            responseData.setContentLength(getDeclaredContentLength(headers));
+            responseData.setResponseBody(new byte[0]);
+            responseData.setMimeType(getContentType(response));
+        } else if (download == null && isDeclaredContentLengthSkipped(headers)) {
+            // the content is not wanted, so it is not fetched either
             responseData.setContentLength(getDeclaredContentLength(headers));
             responseData.setResponseBody(new byte[0]);
             responseData.setMimeType(getContentType(response));
@@ -1918,6 +1923,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         // client indexed content the rest of the crawler would have rejected.
         try {
             checkMaxContentLength(responseData);
+            if (responseData.isOverMaxContentLength() && Method.HEAD != request.getMethod()) {
+                // skipContentOverMaxLength: the resource is returned without its content
+                responseData.setResponseBody(new byte[0]);
+            }
         } catch (final MaxLengthExceededException e) {
             // A download has already been written to a temp file and handed to responseData, and the
             // caller never sees the instance when this throws - CrawlerThread only closes what execute()
@@ -1971,6 +1980,17 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
+     * Tells whether the response declares a length over {@code maxContentLength} and the resource is to be
+     * returned without its content.
+     *
+     * @param headers The response headers.
+     * @return true if the body is not to be fetched.
+     */
+    protected boolean isDeclaredContentLengthSkipped(final Map<String, String> headers) {
+        return skipContentOverMaxLength && maxContentLength != null && getDeclaredContentLength(headers) > maxContentLength.longValue();
+    }
+
+    /**
      * Fails before the body is fetched when the response declares a length over {@code maxContentLength}.
      *
      * @param headers The response headers.
@@ -2020,20 +2040,16 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
-     * Gets the file name of the resource: for a download the one that the browser derived, and for a page the one
-     * that Content-Disposition declares. Either falls back to that of the URL.
+     * Gets the file name of the resource as the HTTP clients do: the one that Content-Disposition declares, or else
+     * that of the URL. The name that the browser suggests for a download is not used, because it is one of its own
+     * making when the response declares none, such as download.pdf, and it ignores the fileNameEncoding parameter.
      *
-     * @param download The download, or null if the resource is a page.
      * @param url The URL the resource was fetched from.
      * @param headers The response headers, keyed by lower-case name.
      * @return The file name, or null if the resource has none.
      */
-    protected String getResourceFileName(final Download download, final String url, final Map<String, String> headers) {
-        if (download == null) {
-            return getHttpFileName(headers.get("content-disposition"), url);
-        }
-        final String suggestedFilename = download.suggestedFilename();
-        return StringUtil.isNotBlank(suggestedFilename) ? suggestedFilename : getFileNameFromUrl(url);
+    protected String getResourceFileName(final String url, final Map<String, String> headers) {
+        return getHttpFileName(headers.get("content-disposition"), url);
     }
 
     /**
