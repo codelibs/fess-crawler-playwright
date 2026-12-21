@@ -35,8 +35,8 @@ import com.microsoft.playwright.BrowserType;
 import com.sun.net.httpserver.HttpServer;
 
 /**
- * The file name that {@link PlaywrightClient} tells: the browser's for a download, and for a page that of
- * Content-Disposition or else of the URL.
+ * The file name that {@link PlaywrightClient} tells: that of Content-Disposition or else of the URL, for a
+ * download as for a page.
  */
 public class PlaywrightClientFileNameTest extends PlainTestCase {
 
@@ -66,6 +66,9 @@ public class PlaywrightClientFileNameTest extends PlainTestCase {
                 exchange.getResponseHeaders().add("Content-Disposition", "attachment; filename=\"report.pdf\"");
             } else if ("/x/get.php".equals(path)) {
                 contentType = "application/octet-stream";
+            } else if (path.startsWith("/files/")) {
+                contentType = "application/octet-stream";
+                exchange.getResponseHeaders().add("Content-Disposition", "attachment");
             } else if ("/named".equals(path)) {
                 // the server writes one byte per character
                 final String header = "inline; filename=\"" + JA + ".html\"";
@@ -78,7 +81,7 @@ public class PlaywrightClientFileNameTest extends PlainTestCase {
             }
             final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", contentType);
-            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.sendResponseHeaders(200, "/chunked.html".equals(path) ? 0 : bytes.length);
             try (OutputStream out = exchange.getResponseBody()) {
                 out.write(bytes);
             }
@@ -100,7 +103,7 @@ public class PlaywrightClientFileNameTest extends PlainTestCase {
         final HttpServer server = startServer();
         try (PlaywrightClient client = newClient()) {
             assertEquals("report.pdf", fileName(client, server, "/download?id=1"));
-            // the browser derives it from the URL when the response declares none
+            // that of the URL when the response declares none
             assertEquals("get.php", fileName(client, server, "/x/get.php?id=1"));
         } finally {
             server.stop(0);
@@ -127,6 +130,43 @@ public class PlaywrightClientFileNameTest extends PlainTestCase {
         try (PlaywrightClient client = newClient()) {
             client.setInitParameterMap(Map.of(AbstractCrawlerClient.FILE_NAME_ENCODING, "Shift_JIS"));
             assertEquals("\u65e5.html", fileName(client, server, "/%93%FA.html"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /** The browser makes a name of its own for a download that declares none, which is not that of the resource. */
+    @Test
+    @Timeout(120)
+    public void test_execute_downloadWithoutDeclaredName() throws Exception {
+        final HttpServer server = startServer();
+        try (PlaywrightClient client = newClient()) {
+            client.setInitParameterMap(Map.of(AbstractCrawlerClient.FILE_NAME_ENCODING, "Shift_JIS"));
+            assertNull(fileName(client, server, "/files/"));
+            assertEquals("\u65e5.pdf", fileName(client, server, "/files/%93%FA.pdf"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /** With skipContentOverMaxLength, a page or a file over the limit is returned without its content. */
+    @Test
+    @Timeout(120)
+    public void test_execute_skipContentOverMaxLength() throws Exception {
+        final HttpServer server = startServer();
+        try (PlaywrightClient client = newClient()) {
+            client.setInitParameterMap(Map.of("maxContentLength", 10L, AbstractCrawlerClient.SKIP_CONTENT_OVER_MAX_LENGTH, "true"));
+            // a declared length, an undeclared one and a download
+            for (final String path : new String[] { "/docs/page.html", "/chunked.html", "/download" }) {
+                try (ResponseData responseData = client.execute(RequestDataBuilder.newRequestData()
+                        .get()
+                        .url("http://127.0.0.1:" + server.getAddress().getPort() + path)
+                        .build())) {
+                    assertTrue(responseData.isOverMaxContentLength());
+                    assertTrue(responseData.getContentLength() > 10L);
+                    assertEquals(0, responseData.getResponseBody().readAllBytes().length);
+                }
+            }
         } finally {
             server.stop(0);
         }

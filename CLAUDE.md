@@ -100,7 +100,8 @@ Factory for registering PlaywrightClient with URL patterns.
 | `requestHeaders` | - | Extra request headers (`RequestHeader[]`) |
 | `navigationTimeout` | Playwright default (30s) | How long a navigation may take (ms) |
 | `renderedStateTimeout` | Playwright default (30s) | How long to wait for `renderedState` (ms); running out is not a failure |
-| `maxContentLength` | - | Maximum content length in bytes |
+| `maxContentLength` | - | Maximum content length in bytes; the per-MIME-type limits of `ContentLengthHelper` apply too (see `getContentLengthLimit`) |
+| `skipContentOverMaxLength` | `false` | Return a resource over the limit without its content instead of failing it |
 
 ## Testing
 
