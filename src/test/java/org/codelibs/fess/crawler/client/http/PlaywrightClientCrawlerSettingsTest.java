@@ -17,9 +17,12 @@ package org.codelibs.fess.crawler.client.http;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.codelibs.core.io.InputStreamUtil;
 import org.codelibs.fess.crawler.builder.RequestDataBuilder;
@@ -52,11 +55,25 @@ public class PlaywrightClientCrawlerSettingsTest extends PlainTestCase {
     private static final boolean HEADLESS = true;
 
     private static PlaywrightClient newClient(final Map<String, Object> paramMap) {
+        return newClient(paramMap, new ArrayList<>());
+    }
+
+    /**
+     * @param tempFiles receives the temp files that the client creates
+     */
+    private static PlaywrightClient newClient(final Map<String, Object> paramMap, final List<File> tempFiles) {
         final MimeTypeHelper mimeTypeHelper = new MimeTypeHelperImpl();
         final PlaywrightClient client = new PlaywrightClient() {
             @Override
             protected Optional<MimeTypeHelper> getMimeTypeHelper() {
                 return Optional.ofNullable(mimeTypeHelper);
+            }
+
+            @Override
+            protected File createTempFile(final String prefix, final String suffix, final File directory) {
+                final File tempFile = super.createTempFile(prefix, suffix, directory);
+                tempFiles.add(tempFile);
+                return tempFile;
             }
         };
         client.setInitParameterMap(paramMap);
@@ -369,10 +386,11 @@ public class PlaywrightClientCrawlerSettingsTest extends PlainTestCase {
 
         final Map<String, Object> paramMap = new HashMap<>();
         paramMap.put("maxContentLength", 1024L);
-        final PlaywrightClient client = newClient(paramMap);
+        // the other tests that run at the same time create files in the same directory, so look at the files of this client
+        final List<File> tempFiles = new CopyOnWriteArrayList<>();
+        final PlaywrightClient client = newClient(paramMap, tempFiles);
         try {
             client.init();
-            final int before = countCrawlerTempFiles();
             try {
                 client.execute(RequestDataBuilder.newRequestData().get().url("http://[::1]:" + port + "/dl").build());
                 fail();
@@ -380,22 +398,15 @@ public class PlaywrightClientCrawlerSettingsTest extends PlainTestCase {
                 assertTrue(e.getMessage().contains("1024"));
             }
             // Deleted in the background, so give the deletion a moment to land.
-            int after = countCrawlerTempFiles();
-            for (int i = 0; i < 40 && after > before; i++) {
+            assertEquals(1, tempFiles.size());
+            for (int i = 0; i < 40 && tempFiles.get(0).exists(); i++) {
                 Thread.sleep(250L);
-                after = countCrawlerTempFiles();
             }
-            assertEquals(before, after);
+            assertFalse(tempFiles.get(0).exists());
         } finally {
             client.close();
             server.stop();
         }
-    }
-
-    private static int countCrawlerTempFiles() {
-        final File tempDir = new File(System.getProperty("java.io.tmpdir"));
-        final File[] files = tempDir.listFiles((dir, name) -> name.startsWith("fess-crawler-playwright-") && name.endsWith(".tmp"));
-        return files == null ? 0 : files.length;
     }
 
     private static Server startNeverRespondingServer(final int port) throws Exception {
