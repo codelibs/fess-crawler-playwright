@@ -120,6 +120,15 @@ public class PlaywrightClientHttpCredentialsTest extends PlainTestCase {
         assertEquals(200, fetch("http://127.0.0.1:" + site.port() + "/").getHttpStatusCode());
     }
 
+    /** The credentials of a host come before those without a hostname, also when added for a crawled port. */
+    @Test
+    public void test_hostCredentialsComeBeforeThoseWithoutHostname() throws IOException {
+        final Site site = startSite("user", "password", "site");
+        client = createClient(createAuthentication(null, -1, "other", "other"), createAuthentication("localhost", -1, "user", "password"));
+
+        assertEquals(200, fetch("http://localhost:" + site.port() + "/").getHttpStatusCode());
+    }
+
     /** The origins are written as a browser writes them, and the narrower authentications come first. */
     @Test
     public void test_createHttpCredentials_origins() {

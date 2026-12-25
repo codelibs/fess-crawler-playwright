@@ -388,7 +388,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             Pattern.compile("^(https?)://(?:[^/?#]*@)?(\\[[^\\]]*\\]|[^:/?#]*)(?::(\\d+))?", Pattern.CASE_INSENSITIVE);
 
     /** The HTTP credentials set on the browser context that this client built, null if none were set. */
-    private List<HttpCredentials> httpCredentials;
+    private volatile List<HttpCredentials> httpCredentials;
 
     /**
      * The timeout for downloading a file, in seconds. Zero or less does not wait at all, so only a
@@ -1341,9 +1341,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             throw new CrawlerSystemException("PlaywrightClient has already been closed. URL: " + url);
         }
 
-        synchronized (currentWorker) {
-            addHttpCredentials(url, currentWorker.getValue3());
-        }
+        addHttpCredentials(url, currentWorker);
 
         // Before the page is fetched, the same point in the request where the HTTP clients read it.
         processRobotsTxt(url, currentWorker.getValue3());
@@ -2868,7 +2866,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final List<HttpCredentials> list = new ArrayList<>();
         Arrays.stream(authentications)
                 .filter(PlaywrightClient::hasBrowserCredentials)
-                .sorted(Comparator.comparingInt(a -> StringUtil.isBlank(a.getHost()) ? 2 : a.getPort() > 0 ? 0 : 1))
+                .sorted(Comparator.comparingInt(a -> StringUtil.isBlank(a.getHost()) ? 2 : a.getPort() >= 0 ? 0 : 1))
                 .forEach(authentication -> {
                     if (StringUtil.isBlank(authentication.getHost())) {
                         logger.warn("A web authentication has no hostname, so its user name and password are sent to any server "
@@ -2879,7 +2877,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     final String[] schemes = StringUtil.isBlank(authentication.getScheme()) ? new String[] { "http", "https" }
                             : new String[] { authentication.getScheme() };
                     for (final String scheme : schemes) {
-                        final String port = authentication.getPort() > 0 ? Integer.toString(authentication.getPort()) : null;
+                        final String port = authentication.getPort() >= 0 ? Integer.toString(authentication.getPort()) : null;
                         list.add(toHttpCredentials(authentication).setOrigin(toOrigin(scheme, authentication.getHost(), port)));
                     }
                 });
@@ -2892,9 +2890,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * another port is not covered until that port is crawled.
      *
      * @param url The URL.
-     * @param browserContext The browser context to set the credentials on.
+     * @param currentWorker The worker whose browser context takes the credentials.
      */
-    protected void addHttpCredentials(final String url, final BrowserContext browserContext) {
+    protected void addHttpCredentials(final String url, final Tuple4<Playwright, Browser, BrowserContext, Page> currentWorker) {
         // A shared worker has the context, and so the authentications, of the client that built it.
         final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
         if (owner == null || owner.httpCredentials == null || owner.httpCredentials.isEmpty()) {
@@ -2907,24 +2905,39 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final String scheme = matcher.group(1);
         final String host = matcher.group(2);
         final String origin = toOrigin(scheme, host, matcher.group(3));
-        final List<HttpCredentials> list = owner.httpCredentials;
-        if (list.stream().anyMatch(c -> origin.equalsIgnoreCase(c.origin))) {
+        if (hasOrigin(owner.httpCredentials, origin)) {
             return;
         }
-        Arrays.stream(owner.resolveAuthentications())
+        final WebAuthenticationConfig authentication = Arrays.stream(owner.resolveAuthentications())
                 .filter(PlaywrightClient::hasBrowserCredentials)
-                .filter(a -> a.getPort() <= 0 && StringUtil.isNotBlank(a.getHost()) && toOriginHost(a.getHost()).equals(toOriginHost(host)))
+                .filter(a -> a.getPort() < 0 && StringUtil.isNotBlank(a.getHost()) && toOriginHost(a.getHost()).equals(toOriginHost(host)))
                 .filter(a -> StringUtil.isBlank(a.getScheme()) || a.getScheme().equalsIgnoreCase(scheme))
                 .findFirst()
-                .ifPresent(authentication -> {
-                    // Before the credentials without an origin, which would match as well
-                    int index = 0;
-                    while (index < list.size() && list.get(index).origin != null) {
-                        index++;
-                    }
-                    list.add(index, toHttpCredentials(authentication).setOrigin(origin));
-                    browserContext.setHTTPCredentials(list);
-                });
+                .orElse(null);
+        if (authentication == null) {
+            return;
+        }
+        // The lock is taken only here, as another request holds it for a whole navigation.
+        synchronized (currentWorker) {
+            // A closed or disconnected worker is left for the request to report.
+            if (closed || !currentWorker.getValue2().isConnected() || hasOrigin(owner.httpCredentials, origin)) {
+                return;
+            }
+            final List<HttpCredentials> list = new ArrayList<>(owner.httpCredentials);
+            // Before the credentials without an origin, which would match as well
+            int index = 0;
+            while (index < list.size() && list.get(index).origin != null) {
+                index++;
+            }
+            list.add(index, toHttpCredentials(authentication).setOrigin(origin));
+            currentWorker.getValue3().setHTTPCredentials(list);
+            // Kept only once the browser has them, so that a failure is tried again
+            owner.httpCredentials = list;
+        }
+    }
+
+    private static boolean hasOrigin(final List<HttpCredentials> list, final String origin) {
+        return list.stream().anyMatch(c -> origin.equalsIgnoreCase(c.origin));
     }
 
     private static boolean hasBrowserCredentials(final WebAuthenticationConfig authentication) {
