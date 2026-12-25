@@ -195,6 +195,16 @@ NewContextOptions contextOptions = new NewContextOptions()
 client.setNewContextOptions(contextOptions);
 ```
 
+The user name and password of a BASIC, DIGEST or NTLM web authentication are given only to the servers that its hostname and port name:
+
+| Hostname | Port | Servers that get the credentials |
+|---|---|---|
+| set | set | That host and port, over `http` and `https` |
+| set | blank | That host, on the default ports and on the port of each URL that is crawled. A redirect that the browser follows by itself to another port is not covered until a URL of that port is crawled |
+| blank | any | Every server that asks for them, including one that a page only loads a script or a frame from. Set the hostname to avoid this |
+
+The realm is not considered.
+
 ### Proxy Configuration
 
 ```java
