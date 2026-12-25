@@ -35,9 +35,14 @@ import org.codelibs.fess.crawler.entity.ResponseData;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
 import org.codelibs.fess.crawler.helper.impl.MimeTypeHelperImpl;
 import org.dbflute.utflute.core.PlainTestCase;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.parallel.Isolated;
+
+import com.microsoft.playwright.Browser;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Playwright;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -134,6 +139,40 @@ public class PlaywrightClientHttpCredentialsTest extends PlainTestCase {
         assertEquals(200, fetch("http://localhost:" + site.port() + "/").getHttpStatusCode());
     }
 
+    /** The credentials of a host name with a sharp s are for that host, not for the one spelled with "ss". */
+    @Test
+    public void test_hostWithSharpS() throws IOException {
+        final Site proxy = startSite("user", "password", "site");
+        client = createProxiedClient(proxy, createAuthentication("stra\u00dfe.test", -1, "user", "password"));
+
+        assertEquals(401, fetch("http://strasse.test/").getHttpStatusCode());
+        assertEquals(Collections.emptyList(), proxy.authorizations);
+        assertEquals(200, fetch("http://stra\u00dfe.test/").getHttpStatusCode());
+        // a port that is added when it is crawled
+        assertEquals(200, fetch("http://stra\u00dfe.test:8080/").getHttpStatusCode());
+    }
+
+    /** The host of an origin is the one that the browser uses for the same host name. */
+    @Test
+    public void test_createHttpCredentials_hostsAsBrowserWritesThem() {
+        final List<String> hosts = List.of("stra\u00dfe.example", "STRA\u1e9eE.example", "\u03b2\u03cc\u03bb\u03bf\u03c2.example",
+                "fu\u00dfball.\u65e5\u672c", "\uff26\u00fc\u00df\u3002example", "\u0646\u0627\u0645\u0647\u200c\u0627\u06cc.example",
+                "\u0915\u094d\u200d\u0937.example", "b\u00fccher.example", "\u65e5\u672c.example", "a\u03f2.example");
+        final List<String> expected;
+        try (Playwright playwright = Playwright.create(); Browser browser = playwright.chromium().launch()) {
+            final Page page = browser.newPage();
+            expected = hosts.stream().map(host -> (String) page.evaluate("h => new URL('http://' + h).origin", host)).toList();
+        }
+
+        for (int i = 0; i < hosts.size(); i++) {
+            final WebAuthenticationConfig authentication = createAuthentication(hosts.get(i), -1, "user", "password");
+            authentication.setScheme("http");
+            Assertions.assertEquals(expected.get(i),
+                    new PlaywrightClient().createHttpCredentials(new WebAuthenticationConfig[] { authentication }).get(0).origin,
+                    hosts.get(i));
+        }
+    }
+
     /** The origins are written as a browser writes them, and the narrower authentications come first. */
     @Test
     public void test_createHttpCredentials_origins() {
@@ -180,6 +219,17 @@ public class PlaywrightClientHttpCredentialsTest extends PlainTestCase {
         initParamMap.put("sharedClient", Boolean.TRUE);
         client.setInitParameterMap(initParamMap);
         client.init();
+    }
+
+    /** A client that reaches every host but a loopback one through the given server. */
+    private static PlaywrightClient createProxiedClient(final Site proxy, final WebAuthenticationConfig... authentications) {
+        final PlaywrightClient client = createClient();
+        final Map<String, Object> initParamMap = new HashMap<>();
+        initParamMap.put(HcHttpClient.AUTHENTICATIONS_PROPERTY, authentications);
+        initParamMap.put(HcHttpClient.PROXY_HOST_PROPERTY, "127.0.0.1");
+        initParamMap.put(HcHttpClient.PROXY_PORT_PROPERTY, proxy.port());
+        client.setInitParameterMap(initParamMap);
+        return client;
     }
 
     private ResponseData fetch(final String url) {
