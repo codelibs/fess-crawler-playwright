@@ -37,6 +37,7 @@ import org.codelibs.fess.crawler.helper.impl.MimeTypeHelperImpl;
 import org.dbflute.utflute.core.PlainTestCase;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.parallel.Isolated;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -45,7 +46,11 @@ import com.sun.net.httpserver.HttpServer;
  *
  * <p>Every server listens on a free port of the loopback address. "localhost" and "127.0.0.1" reach the same
  * server, but are different hosts to the browser.</p>
+ *
+ * <p>Isolated, because the shared worker is one per JVM: a test of another class running at the same time could build
+ * it first, and a client of this class would then browse with that one's settings, without credentials.</p>
  */
+@Isolated
 public class PlaywrightClientHttpCredentialsTest extends PlainTestCase {
 
     private final List<Site> sites = new ArrayList<>();
