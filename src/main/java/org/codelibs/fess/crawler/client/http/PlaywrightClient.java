@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.net.IDN;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -32,6 +33,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -106,6 +108,7 @@ import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.Cookie;
+import com.microsoft.playwright.options.HttpCredentials;
 import com.microsoft.playwright.options.HttpHeader;
 import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.options.Proxy;
@@ -379,6 +382,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * The options for a new browser context.
      */
     protected NewContextOptions newContextOptions;
+
+    /** The scheme, host and port of an http(s) URL. */
+    private static final Pattern URL_ORIGIN_PATTERN =
+            Pattern.compile("^(https?)://(?:[^/?#]*@)?(\\[[^\\]]*\\]|[^:/?#]*)(?::(\\d+))?", Pattern.CASE_INSENSITIVE);
+
+    /** The HTTP credentials set on the browser context that this client built, null if none were set. */
+    private List<HttpCredentials> httpCredentials;
 
     /**
      * The timeout for downloading a file, in seconds. Zero or less does not wait at all, so only a
@@ -1329,6 +1339,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
         final Tuple4<Playwright, Browser, BrowserContext, Page> currentWorker = worker;
         if (currentWorker == null) {
             throw new CrawlerSystemException("PlaywrightClient has already been closed. URL: " + url);
+        }
+
+        synchronized (currentWorker) {
+            addHttpCredentials(url, currentWorker.getValue3());
         }
 
         // Before the page is fetched, the same point in the request where the HTTP clients read it.
@@ -2793,24 +2807,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             return browser.newContext(newContextOptions);
         }
 
-        for (final WebAuthenticationConfig authentication : authentications) {
-            if (logger.isDebugEnabled()) {
-                logger.debug("Processing authentication scheme: {}", authentication.getAuthSchemeType());
-            }
-            // Form authentication is carried into the browser as cookies below, not as a credential
-            // prompt, so the prompt is filled from the first other authentication that has credentials.
-            if (authentication.getAuthSchemeType() != AuthSchemeType.FORM) {
-                final CredentialsConfig credentials = authentication.getCredentials();
-                if (credentials == null || StringUtil.isEmpty(credentials.getUsername())) {
-                    continue;
-                }
-                if (logger.isDebugEnabled()) {
-                    logger.debug("Setting HTTP credentials for non-form authentication");
-                }
-                newContextOptions.setHttpCredentials(credentials.getUsername(),
-                        credentials.getPassword() != null ? credentials.getPassword() : StringUtil.EMPTY);
-                break;
-            }
+        // Form authentication is carried into the browser as cookies below, not as a credential prompt.
+        httpCredentials = createHttpCredentials(authentications);
+        if (!httpCredentials.isEmpty()) {
+            newContextOptions.setHttpCredentials(httpCredentials);
         }
 
         if (logger.isDebugEnabled()) {
@@ -2847,6 +2847,119 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
             return playwrightContext;
         }
+    }
+
+    /**
+     * Builds the credentials that the browser answers an authentication challenge with, one for each origin
+     * that an authentication applies to. Without an origin the browser would answer any server, including one
+     * that a page only loads an image, a script or a frame from.
+     *
+     * <p>A blank scheme stands for both http and https, and a blank port for every port. An origin names one
+     * port, so a blank port starts with the default ports, and {@link #addHttpCredentials} adds the others
+     * as they are crawled. A blank hostname stands for every server.</p>
+     *
+     * <p>The browser takes the first credentials that match, so the narrower authentications come first. The
+     * realm is not considered, as the browser has no means to select by it.</p>
+     *
+     * @param authentications The configured authentications.
+     * @return The credentials, empty if none of the authentications has any for the browser.
+     */
+    protected List<HttpCredentials> createHttpCredentials(final WebAuthenticationConfig[] authentications) {
+        final List<HttpCredentials> list = new ArrayList<>();
+        Arrays.stream(authentications)
+                .filter(PlaywrightClient::hasBrowserCredentials)
+                .sorted(Comparator.comparingInt(a -> StringUtil.isBlank(a.getHost()) ? 2 : a.getPort() > 0 ? 0 : 1))
+                .forEach(authentication -> {
+                    if (StringUtil.isBlank(authentication.getHost())) {
+                        logger.warn("A web authentication has no hostname, so its user name and password are sent to any server "
+                                + "that asks for them.");
+                        list.add(toHttpCredentials(authentication));
+                        return;
+                    }
+                    final String[] schemes = StringUtil.isBlank(authentication.getScheme()) ? new String[] { "http", "https" }
+                            : new String[] { authentication.getScheme() };
+                    for (final String scheme : schemes) {
+                        final String port = authentication.getPort() > 0 ? Integer.toString(authentication.getPort()) : null;
+                        list.add(toHttpCredentials(authentication).setOrigin(toOrigin(scheme, authentication.getHost(), port)));
+                    }
+                });
+        return list;
+    }
+
+    /**
+     * Adds the credentials for the origin of a URL to be crawled, if an authentication with a blank port
+     * applies to it and the origin is not covered yet. A redirect that the browser follows by itself to
+     * another port is not covered until that port is crawled.
+     *
+     * @param url The URL.
+     * @param browserContext The browser context to set the credentials on.
+     */
+    protected void addHttpCredentials(final String url, final BrowserContext browserContext) {
+        // A shared worker has the context, and so the authentications, of the client that built it.
+        final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
+        if (owner == null || owner.httpCredentials == null || owner.httpCredentials.isEmpty()) {
+            return;
+        }
+        final Matcher matcher = URL_ORIGIN_PATTERN.matcher(url);
+        if (!matcher.find()) {
+            return;
+        }
+        final String scheme = matcher.group(1);
+        final String host = matcher.group(2);
+        final String origin = toOrigin(scheme, host, matcher.group(3));
+        final List<HttpCredentials> list = owner.httpCredentials;
+        if (list.stream().anyMatch(c -> origin.equalsIgnoreCase(c.origin))) {
+            return;
+        }
+        Arrays.stream(owner.resolveAuthentications())
+                .filter(PlaywrightClient::hasBrowserCredentials)
+                .filter(a -> a.getPort() <= 0 && StringUtil.isNotBlank(a.getHost()) && toOriginHost(a.getHost()).equals(toOriginHost(host)))
+                .filter(a -> StringUtil.isBlank(a.getScheme()) || a.getScheme().equalsIgnoreCase(scheme))
+                .findFirst()
+                .ifPresent(authentication -> {
+                    // Before the credentials without an origin, which would match as well
+                    int index = 0;
+                    while (index < list.size() && list.get(index).origin != null) {
+                        index++;
+                    }
+                    list.add(index, toHttpCredentials(authentication).setOrigin(origin));
+                    browserContext.setHTTPCredentials(list);
+                });
+    }
+
+    private static boolean hasBrowserCredentials(final WebAuthenticationConfig authentication) {
+        return authentication.getAuthSchemeType() != AuthSchemeType.FORM && authentication.getCredentials() != null
+                && StringUtil.isNotEmpty(authentication.getCredentials().getUsername());
+    }
+
+    private static HttpCredentials toHttpCredentials(final WebAuthenticationConfig authentication) {
+        final CredentialsConfig credentials = authentication.getCredentials();
+        return new HttpCredentials(credentials.getUsername(),
+                credentials.getPassword() != null ? credentials.getPassword() : StringUtil.EMPTY);
+    }
+
+    // An origin as a browser writes it: lower case, an ASCII hostname and no default port
+    private static String toOrigin(final String scheme, final String host, final String port) {
+        final String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+        final boolean defaultPort = port == null || port.equals("https".equals(lowerScheme) ? "443" : "80");
+        return lowerScheme + "://" + toOriginHost(host) + (defaultPort ? "" : ":" + port);
+    }
+
+    private static String toOriginHost(final String host) {
+        String value = host.trim();
+        if (value.indexOf(':') >= 0) {
+            // an IPv6 address
+            if (!value.startsWith("[")) {
+                value = "[" + value + "]";
+            }
+        } else {
+            try {
+                value = IDN.toASCII(value, IDN.ALLOW_UNASSIGNED);
+            } catch (final IllegalArgumentException e) {
+                logger.debug("Not an internationalized domain name: {}", value, e);
+            }
+        }
+        return value.toLowerCase(Locale.ROOT);
     }
 
     /**
