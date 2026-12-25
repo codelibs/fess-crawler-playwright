@@ -195,6 +195,9 @@ NewContextOptions contextOptions = new NewContextOptions()
 client.setNewContextOptions(contextOptions);
 ```
 
+Headers set with `setExtraHTTPHeaders` are sent to every server that the browser requests anything from.
+Use `requestHeaders` for a header that only the crawled site may receive.
+
 The user name and password of a BASIC, DIGEST or NTLM web authentication are given only to the servers that its hostname and port name:
 
 | Hostname | Port | Servers that get the credentials |
@@ -373,10 +376,34 @@ as well:
 | Property | Default | Description |
 |----------|---------|-------------|
 | `userAgent` | browser default | User agent to send. Without it the browser announces itself as HeadlessChrome |
-| `requestHeaders` | - | Extra request headers. Repeated names are joined into one comma-separated value |
+| `requestHeaders` | - | Extra request headers, sent to the crawled site (see [Request Headers](#request-headers)). Repeated names are joined into one comma-separated value |
 | `maxContentLength` | - | Maximum content length in bytes. The limits that the crawler sets for each MIME type apply as well (in Fess, `crawler.document.max.content.length` and `crawler.document.max.content.length.mimetypes`), and the smaller limit decides. A page is checked against the length the response declares before its content is read, and again once its type is known (for an HTML page, by the length of the rendered page); a download is checked after it has been saved, by the type of its content. robots.txt is checked against the limit of `text/plain` |
 | `skipContentOverMaxLength` | `false` | Return a resource over the limit without its content, marked as such, instead of failing it. Fess turns it on for crawls when `crawler.ignore.max.content.length.exception` is `true` |
 | `robotsTxtEnabled` | `true` | Whether the site's `robots.txt` is honoured. Fetched once per host through the browser context, so it goes out over the same proxy, credentials, TLS settings and user agent as the crawl. The rules are evaluated per URL before the page is fetched (a disallowed URL throws `RobotsTxtDisallowedException`, one outside the `Visit-time` throws `RobotsTxtVisitTimeException`), and `Sitemap` lines are handed to the crawler. The waits for `Crawl-delay` and `Request-rate` are made by the crawler's interval controller, not by this client. A site without a robots.txt (404) is crawled; a robots.txt that cannot be read (for example a 503) defers the URL for a later retry unless `robotsTxtAllowOnUnavailable` is set |
+
+#### Request Headers
+
+With Chromium (the default), a request has the headers of `requestHeaders` only when it is for the site
+being crawled: the scheme, host and port of the crawled URL, and for an `http` URL on port 80 also
+`https` on port 443 of the same host. This is decided for each request, including each step of a
+redirect.
+
+- Images, scripts, frames and `fetch`/XHR calls for another host, port or scheme do not get the headers,
+  and neither does a redirect to one. That includes a subdomain: when `example.com` redirects to
+  `www.example.com`, specify the `www` URL to be crawled.
+- robots.txt is resolved once per origin. For a redirect target on another origin it is therefore fetched
+  without the headers, and a 401 or 403 answer there allows every URL of that origin for the rest of the
+  crawl.
+- A configured `Cookie` header is sent with a request only while the browser has no cookie of its own to
+  send with it, so the cookies that the site sets take its place. robots.txt is always fetched with the
+  configured one.
+- Every URL that the crawler fetches gets them, whatever its host, and so does its robots.txt.
+- A window that the page opens and WebSocket connections do not get them.
+- Service workers are bypassed while headers are configured.
+
+Firefox and WebKit do not allow headers to be chosen for each request in this way, so **they send the
+headers with every request**, including those to other servers than the crawled site. A warning is
+logged.
 
 `connectionTimeout` and `soTimeout` are deliberately **not** applied to the browser. Both bound a single
 socket operation, whereas a Playwright timeout bounds a whole browser operation - the values commonly

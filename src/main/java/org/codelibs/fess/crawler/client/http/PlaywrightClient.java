@@ -44,6 +44,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,7 +63,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.io.CloseableUtil;
 import org.codelibs.core.lang.StringUtil;
-import org.codelibs.core.lang.ThreadUtil;
 import org.codelibs.core.misc.Pair;
 import org.codelibs.core.misc.Tuple4;
 import org.codelibs.core.stream.StreamUtil;
@@ -94,12 +94,17 @@ import org.codelibs.fess.crawler.helper.RobotsTxtResponse;
 import org.codelibs.fess.crawler.util.CrawlingParameterUtil;
 import org.codelibs.fess.crawler.util.UserInfoUtil;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
 import com.microsoft.playwright.APIResponse;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.Browser.NewContextOptions;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.BrowserType.LaunchOptions;
+import com.microsoft.playwright.CDPSession;
 import com.microsoft.playwright.Download;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
@@ -389,6 +394,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     /** The HTTP credentials set on the browser context that this client built, null if none were set. */
     private volatile List<HttpCredentials> httpCredentials;
+
+    /** The origins that the pages of this client's worker send the request headers to, empty between requests. */
+    private volatile Set<String> requestHeaderOrigins = Collections.emptySet();
 
     /**
      * The timeout for downloading a file, in seconds. Zero or less does not wait at all, so only a
@@ -763,6 +771,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 UserInfoUtil.removeUserInfo(crashedPage.url())));
         applyTimeouts(page);
         applyResourceBlocking(page);
+        try {
+            applyRequestHeaders(page);
+        } catch (final RuntimeException e) {
+            // nothing else would close it
+            closeQuietly("Page", page, Page::close);
+            throw e;
+        }
         return page;
     }
 
@@ -993,6 +1008,143 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 }
             }
         });
+    }
+
+    /**
+     * Has Chromium add the configured request headers to the requests for the site being crawled.
+     *
+     * <p>Headers set on a browser context go to every server that a page loads anything from, and headers set by a
+     * route go along when the browser follows a redirect. The DevTools protocol reports every request, the steps of a
+     * redirect included, so the headers are added there, one request at a time. Firefox and WebKit have no such
+     * means, so their headers are set on the context (see {@link #initNewContextOptions()}).</p>
+     *
+     * <p>Requests that are not made by the page, such as those of a window that it opens, do not get the headers.</p>
+     *
+     * @param page The page.
+     */
+    protected void applyRequestHeaders(final Page page) {
+        final Map<String, String> requestHeaders = getExtraHttpHeaders();
+        if (requestHeaders.isEmpty()) {
+            return;
+        }
+        if (!DEFAULT_BROWSER_NAME.equals(browserName)) {
+            logger.warn(
+                    "With {}, the configured request headers are sent with every request of the browser, including those to other "
+                            + "servers than the crawled site. Use {} to send them to the crawled site only.",
+                    browserName, DEFAULT_BROWSER_NAME);
+            return;
+        }
+        final CDPSession session = page.context().newCDPSession(page);
+        session.on("Fetch.requestPaused", event -> continueRequest(session, event, requestHeaders));
+        // A service worker would make the requests of the page itself, without the headers. Bypassing it takes the
+        // Network domain to be enabled.
+        final JsonObject bypass = new JsonObject();
+        bypass.addProperty("bypass", true);
+        session.send("Network.enable");
+        session.send("Network.setBypassServiceWorker", bypass);
+        session.send("Fetch.enable");
+    }
+
+    private void continueRequest(final CDPSession session, final JsonObject event, final Map<String, String> requestHeaders) {
+        final JsonObject params = new JsonObject();
+        params.add("requestId", event.get("requestId"));
+        final JsonObject request = event.getAsJsonObject("request");
+        final String url = request.get("url").getAsString();
+        final String origin = toOrigin(url);
+        if (origin != null && requestHeaderOrigins.contains(origin)) {
+            // The list replaces the headers of the request, so it has those of the browser as well
+            final Set<String> configured = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            configured.addAll(requestHeaders.keySet());
+            final JsonObject browserHeaders = request.getAsJsonObject("headers");
+            // The browser lists a Cookie header when it has cookies of its own to send, which a configured one does not
+            // replace, or the session that the site started would be lost
+            if (browserHeaders.keySet().stream().anyMatch("Cookie"::equalsIgnoreCase)) {
+                configured.remove("Cookie");
+            }
+            final JsonArray headers = new JsonArray();
+            browserHeaders.entrySet()
+                    .stream()
+                    .filter(e -> !configured.contains(e.getKey()))
+                    .forEach(e -> headers.add(toHeaderEntry(e.getKey(), e.getValue().getAsString())));
+            requestHeaders.entrySet()
+                    .stream()
+                    .filter(e -> configured.contains(e.getKey()))
+                    .forEach(e -> headers.add(toHeaderEntry(e.getKey(), e.getValue())));
+            params.add("headers", headers);
+        }
+        try {
+            session.send("Fetch.continueRequest", params);
+        } catch (final PlaywrightException e) {
+            // The browser refuses some header names, such as Host, and the page can be torn down with requests in flight
+            logger.warn("Could not send the request to {} with the configured request headers.", UserInfoUtil.removeUserInfo(url), e);
+            failRequest(session, event.get("requestId"), url);
+        }
+    }
+
+    // A request that is neither continued nor failed stays pending until its navigation times out
+    private static void failRequest(final CDPSession session, final JsonElement requestId, final String url) {
+        final JsonObject params = new JsonObject();
+        params.add("requestId", requestId);
+        params.addProperty("errorReason", "Failed");
+        try {
+            session.send("Fetch.failRequest", params);
+        } catch (final PlaywrightException e) {
+            logger.debug("Could not fail the request {}", UserInfoUtil.removeUserInfo(url), e);
+        }
+    }
+
+    private static JsonObject toHeaderEntry(final String name, final String value) {
+        final JsonObject header = new JsonObject();
+        header.addProperty("name", name);
+        header.addProperty("value", value);
+        return header;
+    }
+
+    /**
+     * Returns the origins that the request headers are sent to while a URL is crawled: its own, and for an http URL
+     * on the default port also the https one of the same host, to which sites commonly redirect.
+     *
+     * @param url The URL to be crawled.
+     * @return The origins, empty if the URL is not an http or https one.
+     */
+    protected static Set<String> getRequestHeaderOrigins(final String url) {
+        final Matcher matcher = URL_ORIGIN_PATTERN.matcher(url);
+        if (!matcher.find()) {
+            return Collections.emptySet();
+        }
+        final String scheme = matcher.group(1);
+        final String host = matcher.group(2).toLowerCase(Locale.ROOT);
+        final String port = matcher.group(3);
+        final String origin = joinOrigin(scheme, host, port);
+        if ("http".equalsIgnoreCase(scheme) && (port == null || "80".equals(port))) {
+            return Set.of(origin, joinOrigin("https", host, null));
+        }
+        return Set.of(origin);
+    }
+
+    // A request is compared with the origin as the browser writes it, which Java does not do for every URL, such as for
+    // one with the host straße.test, 127.1 or a long IPv6 address. So the browser reads the URL to be crawled.
+    private Set<String> resolveRequestHeaderOrigins(final Page page, final String url) {
+        if (!DEFAULT_BROWSER_NAME.equals(browserName) || getExtraHttpHeaders().isEmpty()) {
+            return Collections.emptySet();
+        }
+        try {
+            if (page.evaluate("u => { try { return new URL(u).origin; } catch (e) { return null; } }",
+                    url) instanceof final String origin) {
+                return getRequestHeaderOrigins(origin);
+            }
+        } catch (final PlaywrightException e) {
+            // A page that cannot be used is reported by the navigation
+            logger.debug("The browser could not read {}", UserInfoUtil.removeUserInfo(url), e);
+        }
+        return getRequestHeaderOrigins(url);
+    }
+
+    // The host is not converted: the browser writes the URLs of its requests in ASCII already, and IDN of Java would
+    // take straße.test for strasse.test, which is another host to the browser
+    private static String toOrigin(final String url) {
+        final Matcher matcher = URL_ORIGIN_PATTERN.matcher(url);
+        return matcher.find() ? joinOrigin(matcher.group(1), matcher.group(2).toLowerCase(Locale.ROOT), matcher.group(3)) : null;
     }
 
     /**
@@ -1383,12 +1535,15 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 logger.debug("Acquired worker lock for URL: {}", url);
             }
 
+            // The pages of a shared worker are set up with the headers of the client that built it
+            final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
             final ReloadLoopBreaker reloadLoopBreaker = new ReloadLoopBreaker(page);
             boolean failed = false;
             try {
                 page.onRequest(reloadLoopBreaker);
                 page.onResponse(responseHandler);
                 page.onDownload(downloadHandler);
+                owner.requestHeaderOrigins = owner.resolveRequestHeaderOrigins(page, url);
                 if (interceptFromStart) {
                     reloadLoopBreaker.intercept();
                 }
@@ -1483,7 +1638,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     if (logger.isDebugEnabled()) {
                         logger.debug("Waiting {} ms before downloading the content.", contentWaitDuration);
                     }
-                    ThreadUtil.sleep(contentWaitDuration);
+                    // Not a sleep: a request that is intercepted is continued only while Playwright is waiting
+                    page.waitForTimeout(contentWaitDuration);
                 }
 
                 if (logger.isDebugEnabled()) {
@@ -1539,6 +1695,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                     replacePage(currentWorker);
                 }
                 closeExtraPages(currentWorker.getValue4());
+                owner.requestHeaderOrigins = Collections.emptySet();
             }
         }
     }
@@ -2146,7 +2303,7 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * {@link RobotsTxtHelper#checkRobotsTxt(CrawlerContext, String, String, RobotsTxtFetcher, RobotsTxtPolicy)},
      * as the HTTP clients do: once per origin, with redirects followed by the helper, the status code read
      * as RFC 9309 describes and the longest matching rule deciding. This client only supplies the fetch,
-     * {@link #fetchRobotsTxt(String, BrowserContext)}.</p>
+     * {@link #fetchRobotsTxt(String, String, BrowserContext)}.</p>
      *
      * <p>Nothing is checked without a crawl context for the current thread, when the crawl configuration
      * turns robots.txt off, or when no RobotsTxtHelper is available.</p>
@@ -2157,6 +2314,10 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @throws RobotsTxtUnavailableException If robots.txt is unavailable and the URL should be retried later.
      */
     protected void processRobotsTxt(final String url, final BrowserContext browserContext) {
+        processRobotsTxt(url, url, browserContext);
+    }
+
+    private void processRobotsTxt(final String url, final String crawledUrl, final BrowserContext browserContext) {
         // The per-origin state robots.txt is resolved into lives on the crawl context, so there is nothing
         // to check against without one.
         final CrawlerContext crawlerContext = CrawlingParameterUtil.getCrawlerContext();
@@ -2183,8 +2344,8 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                         .intValue());
         // Matched against the user agent the crawl sends, which is the one the browser context carries.
         final String userAgent = getInitParameter(HcHttpClient.USER_AGENT_PROPERTY, null, String.class);
-        robotsTxtHelper.checkRobotsTxt(crawlerContext, url, userAgent, robotsTxtUrl -> fetchRobotsTxt(robotsTxtUrl, browserContext),
-                policy);
+        robotsTxtHelper.checkRobotsTxt(crawlerContext, url, userAgent,
+                robotsTxtUrl -> fetchRobotsTxt(robotsTxtUrl, crawledUrl, browserContext), policy);
     }
 
     /**
@@ -2202,8 +2363,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @throws ChildUrlsException If robots.txt does not allow the URL, or cannot tell whether it does.
      */
     protected void checkRedirectTargetRobotsTxt(final String requestedUrl, final String url, final BrowserContext browserContext) {
+        // The two URLs may write the crawled site differently, such as with 127.1 and 127.0.0.1
+        final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
+        final String origin = toOrigin(url);
+        final boolean crawledSite = owner != null && origin != null && owner.requestHeaderOrigins.contains(origin);
         try {
-            processRobotsTxt(url, browserContext);
+            processRobotsTxt(url, crawledSite ? url : requestedUrl, browserContext);
         } catch (final RobotsTxtDisallowedException | RobotsTxtUnavailableException | RobotsTxtVisitTimeException e) {
             logger.info("robots.txt keeps {} out, which {} led to: {}", url, requestedUrl, e.getClass().getSimpleName());
             throw new ChildUrlsException(Collections.emptySet(), "#robotsTxtDisallowed");
@@ -2223,12 +2388,20 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * the body over whole, so there is no earlier point to stop it.</p>
      *
      * @param robotsTxtUrl The robots.txt URL.
+     * @param crawledUrl The URL being crawled, whose site gets the request headers.
      * @param browserContext The context to fetch it with.
      * @return The response.
      * @throws MaxLengthExceededException If the body is longer than the limit.
      */
-    protected RobotsTxtResponse fetchRobotsTxt(final String robotsTxtUrl, final BrowserContext browserContext) {
-        final APIResponse response = browserContext.request().get(robotsTxtUrl, RequestOptions.create().setMaxRedirects(0));
+    protected RobotsTxtResponse fetchRobotsTxt(final String robotsTxtUrl, final String crawledUrl, final BrowserContext browserContext) {
+        final RequestOptions requestOptions = RequestOptions.create().setMaxRedirects(0);
+        // Firefox and WebKit have the headers on the context already
+        final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
+        if (owner != null && DEFAULT_BROWSER_NAME.equals(owner.browserName)
+                && getRequestHeaderOrigins(crawledUrl).contains(toOrigin(robotsTxtUrl))) {
+            owner.getExtraHttpHeaders().forEach(requestOptions::setHeader);
+        }
+        final APIResponse response = browserContext.request().get(robotsTxtUrl, requestOptions);
         try {
             final int statusCode = response.status();
             final Map<String, String> headers = toHeaderMap(response.headersArray());
@@ -2675,8 +2848,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             options.setUserAgent(userAgent);
         }
 
+        // Chromium adds them request by request instead (see applyRequestHeaders)
         final Map<String, String> extraHttpHeaders = getExtraHttpHeaders();
-        if (!extraHttpHeaders.isEmpty()) {
+        if (!extraHttpHeaders.isEmpty() && !DEFAULT_BROWSER_NAME.equals(browserName)) {
             if (logger.isDebugEnabled()) {
                 logger.debug("Applying {} configured request header(s)", extraHttpHeaders.size());
             }
@@ -2736,12 +2910,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
-     * Builds the extra HTTP headers to send with every request from the configured request headers.
+     * Builds the HTTP headers to send from the configured request headers.
      *
      * <p>HTTP allows a header to appear more than once, but Playwright takes a plain map, so repeated
      * names are joined into the single comma-separated value that is equivalent per RFC 9110.</p>
      *
-     * @return The headers to set on the browser context, empty if none are configured.
+     * @return The headers, empty if none are configured.
      */
     protected Map<String, String> getExtraHttpHeaders() {
         final RequestHeader[] requestHeaders =
@@ -2953,9 +3127,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     // An origin as a browser writes it: lower case, an ASCII hostname and no default port
     private static String toOrigin(final String scheme, final String host, final String port) {
+        return joinOrigin(scheme, toOriginHost(host), port);
+    }
+
+    private static String joinOrigin(final String scheme, final String host, final String port) {
         final String lowerScheme = scheme.toLowerCase(Locale.ROOT);
         final boolean defaultPort = port == null || port.equals("https".equals(lowerScheme) ? "443" : "80");
-        return lowerScheme + "://" + toOriginHost(host) + (defaultPort ? "" : ":" + port);
+        return lowerScheme + "://" + host + (defaultPort ? "" : ":" + port);
     }
 
     private static String toOriginHost(final String host) {
