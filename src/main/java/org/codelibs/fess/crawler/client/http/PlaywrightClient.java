@@ -28,6 +28,7 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -391,6 +392,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     /** The scheme, host and port of an http(s) URL. */
     private static final Pattern URL_ORIGIN_PATTERN =
             Pattern.compile("^(https?)://(?:[^/?#]*@)?(\\[[^\\]]*\\]|[^:/?#]*)(?::(\\d+))?", Pattern.CASE_INSENSITIVE);
+
+    /** The characters that separate the labels of a host name. */
+    private static final Pattern LABEL_SEPARATOR_PATTERN = Pattern.compile("[.\\u3002\\uFF0E\\uFF61]");
+
+    /** The characters that IDNA2003 replaces or removes, and UTS #46 keeps: sharp s, final sigma and the joiners. */
+    private static final String DEVIATION_CHARACTERS = "\u00df\u03c2\u200c\u200d";
 
     /** The HTTP credentials set on the browser context that this client built, null if none were set. */
     private volatile List<HttpCredentials> httpCredentials;
@@ -3144,13 +3151,88 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 value = "[" + value + "]";
             }
         } else {
-            try {
-                value = IDN.toASCII(value, IDN.ALLOW_UNASSIGNED);
-            } catch (final IllegalArgumentException e) {
-                logger.debug("Not an internationalized domain name: {}", value, e);
-            }
+            value = Arrays.stream(LABEL_SEPARATOR_PATTERN.split(value, -1))
+                    .map(PlaywrightClient::toAsciiLabel)
+                    .collect(Collectors.joining("."));
         }
         return value.toLowerCase(Locale.ROOT);
+    }
+
+    // IDN of Java follows IDNA2003, which spells straße as strasse, another name to a browser (UTS #46)
+    private static String toAsciiLabel(final String label) {
+        // Character.toLowerCase() makes the capital sharp s a small one and keeps the final sigma, as browsers do
+        final String lower = label.codePoints()
+                .map(Character::toLowerCase)
+                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+                .toString();
+        // looked for before NFKC, which makes a final sigma of the lunate one, a plain sigma to browsers
+        if (lower.codePoints().anyMatch(c -> DEVIATION_CHARACTERS.indexOf(c) >= 0)) {
+            // only lower case and NFKC, not the whole mapping table of UTS #46
+            return "xn--" + toPunycode(Normalizer.normalize(lower, Normalizer.Form.NFKC));
+        }
+        try {
+            return IDN.toASCII(label, IDN.ALLOW_UNASSIGNED);
+        } catch (final IllegalArgumentException e) {
+            logger.debug("Not an internationalized domain name: {}", label, e);
+            return label;
+        }
+    }
+
+    // Punycode of RFC 3492, which the JDK offers only along with the mapping of IDNA2003
+    private static String toPunycode(final String label) {
+        final int[] input = label.codePoints().toArray();
+        final StringBuilder output = new StringBuilder();
+        Arrays.stream(input).filter(c -> c < 0x80).forEach(output::appendCodePoint);
+        final int basicLength = output.length();
+        if (basicLength > 0) {
+            output.append('-');
+        }
+        int next = 0x80;
+        int delta = 0;
+        int bias = 72;
+        int handled = basicLength;
+        while (handled < input.length) {
+            final int lowest = next;
+            final int current = Arrays.stream(input).filter(c -> c >= lowest).min().getAsInt();
+            delta += (current - next) * (handled + 1);
+            for (final int c : input) {
+                if (c < current) {
+                    delta++;
+                } else if (c == current) {
+                    int q = delta;
+                    for (int k = 36;; k += 36) {
+                        final int threshold = Math.clamp(k - bias, 1, 26);
+                        if (q < threshold) {
+                            break;
+                        }
+                        output.append(toPunycodeDigit(threshold + (q - threshold) % (36 - threshold)));
+                        q = (q - threshold) / (36 - threshold);
+                    }
+                    output.append(toPunycodeDigit(q));
+                    bias = adaptPunycodeBias(delta, handled + 1, handled == basicLength);
+                    delta = 0;
+                    handled++;
+                }
+            }
+            delta++;
+            next = current + 1;
+        }
+        return output.toString();
+    }
+
+    private static char toPunycodeDigit(final int digit) {
+        return (char) (digit < 26 ? 'a' + digit : '0' + digit - 26);
+    }
+
+    private static int adaptPunycodeBias(final int delta, final int length, final boolean first) {
+        int value = first ? delta / 700 : delta / 2;
+        value += value / length;
+        int k = 0;
+        while (value > 455) {
+            value /= 35;
+            k += 36;
+        }
+        return k + 36 * value / (value + 38);
     }
 
     /**
