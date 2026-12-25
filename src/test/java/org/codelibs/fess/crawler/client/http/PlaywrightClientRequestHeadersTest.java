@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import javax.net.ssl.KeyManagerFactory;
@@ -55,6 +56,10 @@ import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Isolated;
 
+import com.microsoft.playwright.Browser;
+import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.PlaywrightException;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -270,24 +275,7 @@ public class PlaywrightClientRequestHeadersTest extends PlainTestCase {
         site.redirect("/", other.url("127.0.0.1", "/landing"));
         final PlaywrightClient client = createClient(headers("X-Test", "value"));
 
-        final CrawlerContext crawlerContext = new CrawlerContext();
-        crawlerContext.setUrlFilter(new UrlFilterImpl() {
-            @Override
-            public boolean match(final String url) {
-                return true;
-            }
-
-            @Override
-            public void addExclude(final String urlPattern) {
-                // the rules of robots.txt are not needed here
-            }
-        });
-        CrawlingParameterUtil.setCrawlerContext(crawlerContext);
-        try {
-            fetch(client, site.url("localhost", "/"));
-        } finally {
-            CrawlingParameterUtil.setCrawlerContext(null);
-        }
+        crawl(client, site.url("localhost", "/"));
 
         site.assertHeader("X-Test", "value", "/robots.txt", "/");
         other.assertRequested("/robots.txt", "/landing");
@@ -386,6 +374,109 @@ public class PlaywrightClientRequestHeadersTest extends PlainTestCase {
         other.assertNoHeader("X-Test");
     }
 
+    /** A host name is compared as the browser writes it, which is not how Java converts this one. */
+    @Test
+    public void test_hostWithSharpS() throws IOException {
+        assertHeaderThroughProxy("http://stra\u00dfe.test/eszett", "/eszett");
+    }
+
+    /** The long form of an IPv6 address is the same site as its short form. */
+    @Test
+    public void test_longFormOfIpv6Address() throws IOException {
+        assertHeaderThroughProxy("http://[2001:db8:0:0:0:0:0:1]/ipv6", "/ipv6");
+    }
+
+    /** A default port written with a leading zero is the same site. */
+    @Test
+    public void test_portWithLeadingZero() throws IOException {
+        assertHeaderThroughProxy("http://port.test:080/port", "/port");
+    }
+
+    /** A percent-encoded host name is the same site as the decoded one. */
+    @Test
+    public void test_percentEncodedHost() throws IOException {
+        assertHeaderThroughProxy("http://pct%2dhost.test/percent", "/percent");
+    }
+
+    /** A short form of an IPv4 address is the same site as its full form. */
+    @Test
+    public void test_shortFormOfIpv4Address() throws IOException {
+        final Site site = startSite();
+        final PlaywrightClient client = createClient(headers("X-Test", "value"));
+
+        fetch(client, site.url("127.1", "/"));
+
+        site.assertHeader("X-Test", "value", "/");
+    }
+
+    /** The URL is read by the browser also when the pages may not run scripts. */
+    @Test
+    public void test_javaScriptDisabled() throws IOException {
+        final Site proxy = startSite();
+        final PlaywrightClient client = createClient(proxied(proxy));
+        client.setNewContextOptions(new Browser.NewContextOptions().setJavaScriptEnabled(false));
+
+        fetch(client, "http://stra\u00dfe.test/eszett");
+
+        proxy.assertHeader("X-Test", "value", "/eszett");
+    }
+
+    /** robots.txt of a URL that the browser writes differently has the headers too. */
+    @Test
+    public void test_robotsTxtOfUrlInAnotherForm() throws IOException {
+        final Site site = startSite();
+        site.page("/robots.txt", "User-agent: *\nDisallow:\n");
+        final PlaywrightClient client = createClient(headers("X-Test", "value"));
+
+        crawl(client, site.url("127.1", "/"));
+
+        // also the one read again for the URL as the browser writes it
+        assertEquals("value", site.request("/robots.txt").getFirst("X-Test"));
+        site.assertHeader("X-Test", "value", "/robots.txt", "/");
+    }
+
+    /** A configured Cookie header is sent only where the browser has no cookie of its own to send. */
+    @Test
+    public void test_cookiesOfSiteComeBeforeConfiguredCookie() throws IOException {
+        final Site site = startSite();
+        site.cookie("/app/login", "session=abc; Path=/app", "/app/home");
+        site.page("/app/home", "<html><body><img src=\"/app/image.png\"><img src=\"/outside.png\">"
+                + "<script>fetch('/app/omitted', {credentials: 'omit'});</script></body></html>");
+        final PlaywrightClient client = createClient(headers("Cookie", "token=secret"));
+
+        fetch(client, site.url("localhost", "/app/login"));
+        fetch(client, site.url("localhost", "/app/later"));
+        fetch(client, site.url("localhost", "/elsewhere"));
+
+        // no cookie of the browser yet, none for the path, or none to be sent
+        site.assertHeader("Cookie", "token=secret", "/app/login", "/outside.png", "/app/omitted", "/elsewhere");
+        site.assertHeader("Cookie", "session=abc", "/app/home", "/app/image.png", "/app/later");
+    }
+
+    /** A page that cannot be set up to add the headers is not left open. */
+    @Test
+    public void test_pageIsClosedWhenHeadersCannotBeAdded() throws IOException {
+        final AtomicBoolean failing = new AtomicBoolean();
+        final PlaywrightClient client = new PlaywrightClient() {
+            @Override
+            protected void applyRequestHeaders(final Page page) {
+                if (failing.get()) {
+                    throw new PlaywrightException("failure");
+                }
+                super.applyRequestHeaders(page);
+            }
+        };
+        client.setInitParameterMap(headers("X-Test", "value"));
+        clients.add(client);
+        client.init();
+        final BrowserContext context = client.worker.getValue3();
+        failing.set(true);
+
+        Assertions.assertThrows(PlaywrightException.class, () -> client.createPage(context));
+
+        assertEquals(1, context.pages().size());
+    }
+
     /** The https form of an http URL is the same site, other ports, schemes and hosts are not. */
     @Test
     public void test_getRequestHeaderOrigins() {
@@ -393,9 +484,49 @@ public class PlaywrightClientRequestHeadersTest extends PlainTestCase {
                 PlaywrightClient.getRequestHeaderOrigins("HTTP://Example.COM:80/path"));
         assertEquals(Set.of("https://example.com"), PlaywrightClient.getRequestHeaderOrigins("https://example.com/"));
         assertEquals(Set.of("http://example.com:8080"), PlaywrightClient.getRequestHeaderOrigins("http://example.com:8080/"));
-        assertEquals(Set.of("http://xn--wgv71a.example", "https://xn--wgv71a.example"),
-                PlaywrightClient.getRequestHeaderOrigins("http://\u65e5\u672c.example"));
+        // not strasse.example, which the browser takes for another host
+        assertEquals(Set.of("http://stra\u00dfe.example", "https://stra\u00dfe.example"),
+                PlaywrightClient.getRequestHeaderOrigins("http://stra\u00dfe.example"));
         assertEquals(Collections.emptySet(), PlaywrightClient.getRequestHeaderOrigins("data:text/html,x"));
+    }
+
+    private void assertHeaderThroughProxy(final String url, final String path) throws IOException {
+        final Site proxy = startSite();
+        final PlaywrightClient client = createClient(proxied(proxy));
+
+        assertEquals(200, fetch(client, url).getHttpStatusCode());
+
+        proxy.assertHeader("X-Test", "value", path);
+    }
+
+    /** The parameters of a client that reaches every host but a loopback one through the given server. */
+    private static Map<String, Object> proxied(final Site proxy) {
+        final Map<String, Object> params = headers("X-Test", "value");
+        params.put(HcHttpClient.PROXY_HOST_PROPERTY, "127.0.0.1");
+        params.put(HcHttpClient.PROXY_PORT_PROPERTY, proxy.port());
+        return params;
+    }
+
+    /** Fetches a URL in a crawl, where robots.txt is read. */
+    private static void crawl(final PlaywrightClient client, final String url) {
+        final CrawlerContext crawlerContext = new CrawlerContext();
+        crawlerContext.setUrlFilter(new UrlFilterImpl() {
+            @Override
+            public boolean match(final String target) {
+                return true;
+            }
+
+            @Override
+            public void addExclude(final String urlPattern) {
+                // the rules of robots.txt are not needed here
+            }
+        });
+        CrawlingParameterUtil.setCrawlerContext(crawlerContext);
+        try {
+            fetch(client, url);
+        } finally {
+            CrawlingParameterUtil.setCrawlerContext(null);
+        }
     }
 
     private static Map<String, Object> headers(final String... namesAndValues) {

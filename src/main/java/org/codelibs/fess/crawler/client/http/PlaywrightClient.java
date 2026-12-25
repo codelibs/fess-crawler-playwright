@@ -771,7 +771,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
                 UserInfoUtil.removeUserInfo(crashedPage.url())));
         applyTimeouts(page);
         applyResourceBlocking(page);
-        applyRequestHeaders(page);
+        try {
+            applyRequestHeaders(page);
+        } catch (final RuntimeException e) {
+            // nothing else would close it
+            closeQuietly("Page", page, Page::close);
+            throw e;
+        }
         return page;
     }
 
@@ -1049,13 +1055,21 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             // The list replaces the headers of the request, so it has those of the browser as well
             final Set<String> configured = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
             configured.addAll(requestHeaders.keySet());
+            final JsonObject browserHeaders = request.getAsJsonObject("headers");
+            // The browser lists a Cookie header when it has cookies of its own to send, which a configured one does not
+            // replace, or the session that the site started would be lost
+            if (browserHeaders.keySet().stream().anyMatch("Cookie"::equalsIgnoreCase)) {
+                configured.remove("Cookie");
+            }
             final JsonArray headers = new JsonArray();
-            request.getAsJsonObject("headers")
-                    .entrySet()
+            browserHeaders.entrySet()
                     .stream()
                     .filter(e -> !configured.contains(e.getKey()))
                     .forEach(e -> headers.add(toHeaderEntry(e.getKey(), e.getValue().getAsString())));
-            requestHeaders.forEach((name, value) -> headers.add(toHeaderEntry(name, value)));
+            requestHeaders.entrySet()
+                    .stream()
+                    .filter(e -> configured.contains(e.getKey()))
+                    .forEach(e -> headers.add(toHeaderEntry(e.getKey(), e.getValue())));
             params.add("headers", headers);
         }
         try {
@@ -1099,18 +1113,38 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             return Collections.emptySet();
         }
         final String scheme = matcher.group(1);
-        final String host = matcher.group(2);
+        final String host = matcher.group(2).toLowerCase(Locale.ROOT);
         final String port = matcher.group(3);
-        final String origin = toOrigin(scheme, host, port);
+        final String origin = joinOrigin(scheme, host, port);
         if ("http".equalsIgnoreCase(scheme) && (port == null || "80".equals(port))) {
-            return Set.of(origin, toOrigin("https", host, null));
+            return Set.of(origin, joinOrigin("https", host, null));
         }
         return Set.of(origin);
     }
 
+    // A request is compared with the origin as the browser writes it, which Java does not do for every URL, such as for
+    // one with the host straße.test, 127.1 or a long IPv6 address. So the browser reads the URL to be crawled.
+    private Set<String> resolveRequestHeaderOrigins(final Page page, final String url) {
+        if (!DEFAULT_BROWSER_NAME.equals(browserName) || getExtraHttpHeaders().isEmpty()) {
+            return Collections.emptySet();
+        }
+        try {
+            if (page.evaluate("u => { try { return new URL(u).origin; } catch (e) { return null; } }",
+                    url) instanceof final String origin) {
+                return getRequestHeaderOrigins(origin);
+            }
+        } catch (final PlaywrightException e) {
+            // A page that cannot be used is reported by the navigation
+            logger.debug("The browser could not read {}", UserInfoUtil.removeUserInfo(url), e);
+        }
+        return getRequestHeaderOrigins(url);
+    }
+
+    // The host is not converted: the browser writes the URLs of its requests in ASCII already, and IDN of Java would
+    // take straße.test for strasse.test, which is another host to the browser
     private static String toOrigin(final String url) {
         final Matcher matcher = URL_ORIGIN_PATTERN.matcher(url);
-        return matcher.find() ? toOrigin(matcher.group(1), matcher.group(2), matcher.group(3)) : null;
+        return matcher.find() ? joinOrigin(matcher.group(1), matcher.group(2).toLowerCase(Locale.ROOT), matcher.group(3)) : null;
     }
 
     /**
@@ -1503,13 +1537,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
             // The pages of a shared worker are set up with the headers of the client that built it
             final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
-            owner.requestHeaderOrigins = getRequestHeaderOrigins(url);
             final ReloadLoopBreaker reloadLoopBreaker = new ReloadLoopBreaker(page);
             boolean failed = false;
             try {
                 page.onRequest(reloadLoopBreaker);
                 page.onResponse(responseHandler);
                 page.onDownload(downloadHandler);
+                owner.requestHeaderOrigins = owner.resolveRequestHeaderOrigins(page, url);
                 if (interceptFromStart) {
                     reloadLoopBreaker.intercept();
                 }
@@ -2329,8 +2363,12 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @throws ChildUrlsException If robots.txt does not allow the URL, or cannot tell whether it does.
      */
     protected void checkRedirectTargetRobotsTxt(final String requestedUrl, final String url, final BrowserContext browserContext) {
+        // The two URLs may write the crawled site differently, such as with 127.1 and 127.0.0.1
+        final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
+        final String origin = toOrigin(url);
+        final boolean crawledSite = owner != null && origin != null && owner.requestHeaderOrigins.contains(origin);
         try {
-            processRobotsTxt(url, requestedUrl, browserContext);
+            processRobotsTxt(url, crawledSite ? url : requestedUrl, browserContext);
         } catch (final RobotsTxtDisallowedException | RobotsTxtUnavailableException | RobotsTxtVisitTimeException e) {
             logger.info("robots.txt keeps {} out, which {} led to: {}", url, requestedUrl, e.getClass().getSimpleName());
             throw new ChildUrlsException(Collections.emptySet(), "#robotsTxtDisallowed");
@@ -3089,9 +3127,13 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
     // An origin as a browser writes it: lower case, an ASCII hostname and no default port
     private static String toOrigin(final String scheme, final String host, final String port) {
+        return joinOrigin(scheme, toOriginHost(host), port);
+    }
+
+    private static String joinOrigin(final String scheme, final String host, final String port) {
         final String lowerScheme = scheme.toLowerCase(Locale.ROOT);
         final boolean defaultPort = port == null || port.equals("https".equals(lowerScheme) ? "443" : "80");
-        return lowerScheme + "://" + toOriginHost(host) + (defaultPort ? "" : ":" + port);
+        return lowerScheme + "://" + host + (defaultPort ? "" : ":" + port);
     }
 
     private static String toOriginHost(final String host) {

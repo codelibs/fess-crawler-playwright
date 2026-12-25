@@ -391,6 +391,12 @@ redirect.
 - Images, scripts, frames and `fetch`/XHR calls for another host, port or scheme do not get the headers,
   and neither does a redirect to one. That includes a subdomain: when `example.com` redirects to
   `www.example.com`, specify the `www` URL to be crawled.
+- robots.txt is resolved once per origin. For a redirect target on another origin it is therefore fetched
+  without the headers, and a 401 or 403 answer there allows every URL of that origin for the rest of the
+  crawl.
+- A configured `Cookie` header is sent with a request only while the browser has no cookie of its own to
+  send with it, so the cookies that the site sets take its place. robots.txt is always fetched with the
+  configured one.
 - Every URL that the crawler fetches gets them, whatever its host, and so does its robots.txt.
 - A window that the page opens and WebSocket connections do not get them.
 - Service workers are bypassed while headers are configured.
