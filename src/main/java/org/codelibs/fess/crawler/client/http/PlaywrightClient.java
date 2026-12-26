@@ -1502,9 +1502,6 @@ public class PlaywrightClient extends AbstractCrawlerClient {
 
         addHttpCredentials(url, currentWorker);
 
-        // Before the page is fetched, the same point in the request where the HTTP clients read it.
-        processRobotsTxt(url, currentWorker.getValue3());
-
         final AtomicReference<Response> responseRef = new AtomicReference<>();
         final AtomicReference<Download> downloadRef = new AtomicReference<>();
 
@@ -1541,6 +1538,11 @@ public class PlaywrightClient extends AbstractCrawlerClient {
             if (logger.isDebugEnabled()) {
                 logger.debug("Acquired worker lock for URL: {}", url);
             }
+
+            // Before the page is fetched, the same point in the request where the HTTP clients read it. It is
+            // fetched with the browser context, so it takes the lock too: Playwright's objects must not be
+            // used by two threads at a time.
+            processRobotsTxt(url, currentWorker.getValue3());
 
             // The pages of a shared worker are set up with the headers of the client that built it
             final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;

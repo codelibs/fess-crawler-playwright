@@ -27,6 +27,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.codelibs.fess.crawler.CrawlerContext;
 import org.codelibs.fess.crawler.entity.HostState;
@@ -729,5 +734,54 @@ public class PlaywrightClientRobotsTxtTest extends PlainTestCase {
                     final HostState hostState = crawlerContext.getHostState(baseUrl);
                     assertEquals(5000L, hostState.getDelayMillis(System.currentTimeMillis()));
                 });
+    }
+
+    /**
+     * Playwright's objects must not be used by two threads at a time, so robots.txt of a site not seen yet waits
+     * for the request that is navigating.
+     */
+    @Test
+    @Timeout(60)
+    public void test_execute_robotsTxtIsNotFetchedWhileAnotherRequestNavigates() throws Exception {
+        final int port = freePort();
+        final int otherPort = freePort();
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch navigating = new CountDownLatch(1);
+        final Map<String, Route> routes = Map.of("/robots.txt", status(404), "/slow.html", (response, callback) -> {
+            events.add("navigation started");
+            navigating.countDown();
+            Thread.sleep(2000L);
+            events.add("navigation answered");
+            text("slow").serve(response, callback);
+        });
+        final Server otherSite = startSite(otherPort, Map.of("/robots.txt", (response, callback) -> {
+            events.add("other robots.txt");
+            status(404).serve(response, callback);
+        }), Collections.synchronizedList(new ArrayList<>()));
+        try {
+            crawl(port, routes, new HashMap<>(), new RecordingUrlFilter(), Collections.synchronizedList(new ArrayList<>()),
+                    (client, baseUrl, crawlerContext) -> {
+                        final ExecutorService executor = Executors.newSingleThreadExecutor();
+                        try {
+                            final Future<ResponseData> other = executor.submit(() -> {
+                                assertTrue(navigating.await(30, TimeUnit.SECONDS));
+                                CrawlingParameterUtil.setCrawlerContext(crawlerContext);
+                                try {
+                                    return get(client, "http://[::1]:" + otherPort + "/page.html");
+                                } finally {
+                                    CrawlingParameterUtil.setCrawlerContext(null);
+                                }
+                            });
+                            assertEquals(200, get(client, baseUrl + "/slow.html").getHttpStatusCode());
+                            assertEquals(200, other.get(30, TimeUnit.SECONDS).getHttpStatusCode());
+                        } finally {
+                            executor.shutdownNow();
+                        }
+                    });
+        } finally {
+            otherSite.stop();
+        }
+
+        assertEquals(List.of("navigation started", "navigation answered", "other robots.txt"), events);
     }
 }
