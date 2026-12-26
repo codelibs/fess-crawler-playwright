@@ -307,6 +307,9 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      */
     protected static final String PROXY_BYPASS_PROPERTY = "proxyBypass";
 
+    /** Milliseconds to wait for robots.txt from a proxy, unless the crawl sets its own timeouts. */
+    private static final Integer ROBOTS_TXT_PROXY_TIMEOUT = 30000;
+
     /**
      * The date format for the last modified header.
      */
@@ -2385,10 +2388,83 @@ public class PlaywrightClient extends AbstractCrawlerClient {
     }
 
     /**
+     * Returns whether robots.txt at a URL has to be sent to the proxy as a plain request. The requests of the
+     * browser context, unlike those of its pages, ask the proxy for a tunnel even for http, which a proxy
+     * usually allows only for https. The refusal would read as a site without a robots.txt.
+     *
+     * @param url The URL.
+     * @return true for an http URL that goes through the proxy.
+     */
+    protected boolean isForwardedByProxy(final String url) {
+        final String proxyHost = getInitParameter(HcHttpClient.PROXY_HOST_PROPERTY, null, String.class);
+        // The HTTP client needs a port and speaks to an HTTP proxy only, so anything else is left to the browser
+        if (StringUtils.isBlank(proxyHost) || proxyHost.contains("://")
+                || getInitParameter(HcHttpClient.PROXY_PORT_PROPERTY, null, Integer.class) == null) {
+            return false;
+        }
+        final Matcher matcher = URL_ORIGIN_PATTERN.matcher(url);
+        if (!matcher.find() || !"http".equalsIgnoreCase(matcher.group(1))) {
+            return false;
+        }
+        final String bypass = getInitParameter(PROXY_BYPASS_PROPERTY, null, String.class);
+        if (bypass == null) {
+            return true;
+        }
+        // as the browser context reads proxyBypass: each entry stands for a domain and its subdomains
+        final String host = "." + matcher.group(2).toLowerCase(Locale.ROOT);
+        return Arrays.stream(bypass.split(","))
+                .map(entry -> entry.trim().toLowerCase(Locale.ROOT))
+                .filter(entry -> !entry.isEmpty())
+                .noneMatch(entry -> host.endsWith(entry.startsWith(".") ? entry : "." + entry));
+    }
+
+    /**
+     * Fetches a robots.txt URL with the HTTP client, which sends an http URL to a proxy as it is. The client is
+     * set up with the parameters of the crawl, except for what must not happen or be sent here.
+     *
+     * @param params The parameters of the client that built the browser.
+     * @param authentications The authentications of that client.
+     * @param robotsTxtUrl The robots.txt URL.
+     * @param sendRequestHeaders Whether the configured request headers go to the site of this URL.
+     * @return The response.
+     * @throws IOException If robots.txt cannot be fetched.
+     */
+    private RobotsTxtResponse fetchRobotsTxtThroughProxy(final Map<String, Object> params, final WebAuthenticationConfig[] authentications,
+            final String robotsTxtUrl, final boolean sendRequestHeaders) throws IOException {
+        final Map<String, Object> clientParams = new HashMap<>(params);
+        // A form login runs when the client is initialized, and the browser context has already logged in. Without
+        // credentials for the proxy, the HTTP client offers it those of an authentication without a hostname.
+        final boolean proxyHasCredentials = params.get(HcHttpClient.PROXY_CREDENTIALS_PROPERTY) != null;
+        clientParams.put(HcHttpClient.AUTHENTICATIONS_PROPERTY,
+                Arrays.stream(authentications)
+                        .filter(a -> a.getAuthSchemeType() != AuthSchemeType.FORM)
+                        .filter(a -> proxyHasCredentials || StringUtil.isNotBlank(a.getHost()))
+                        .toArray(WebAuthenticationConfig[]::new));
+        if (!sendRequestHeaders) {
+            clientParams.remove(HcHttpClient.REQUEST_HEADERS_PROPERTY);
+        }
+        // Otherwise the HTTP client bypasses the proxy for the hosts of http.nonProxyHosts, unlike the browser
+        clientParams.put(HcHttpClient.NON_PROXY_HOSTS_PROPERTY, StringUtil.EMPTY);
+        // The HTTP client waits for a response forever by default
+        clientParams.putIfAbsent(HcHttpClient.CONNECTION_TIMEOUT_PROPERTY, ROBOTS_TXT_PROXY_TIMEOUT);
+        clientParams.putIfAbsent(HcHttpClient.SO_TIMEOUT_PROPERTY, ROBOTS_TXT_PROXY_TIMEOUT);
+
+        final ContentLengthHelper lengthHelper = new ContentLengthHelper();
+        lengthHelper.setDefaultMaxLength(getContentLengthLimit("text/plain"));
+        try (final Hc5HttpClient client = new Hc5HttpClient()) {
+            client.setInitParameterMap(clientParams);
+            client.contentLengthHelper = lengthHelper;
+            client.init();
+            return client.fetchRobotsTxt(robotsTxtUrl);
+        }
+    }
+
+    /**
      * Fetches a robots.txt URL once, without following redirects.
      *
      * <p>Fetched through the browser context, so it goes out over the same proxy, credentials, TLS
-     * settings and user agent as the crawl itself. A redirect comes back as it is, for
+     * settings and user agent as the crawl itself, except for an http URL behind a proxy (see
+     * {@link #isForwardedByProxy(String)}), which the HTTP client fetches. A redirect comes back as it is, for
      * {@link RobotsTxtHelper} to follow and count.</p>
      *
      * <p>The body of a 2xx response is bounded like a page, since it comes from whatever host the crawl
@@ -2400,14 +2476,20 @@ public class PlaywrightClient extends AbstractCrawlerClient {
      * @param crawledUrl The URL being crawled, whose site gets the request headers.
      * @param browserContext The context to fetch it with.
      * @return The response.
+     * @throws IOException If robots.txt cannot be fetched.
      * @throws MaxLengthExceededException If the body is longer than the limit.
      */
-    protected RobotsTxtResponse fetchRobotsTxt(final String robotsTxtUrl, final String crawledUrl, final BrowserContext browserContext) {
+    protected RobotsTxtResponse fetchRobotsTxt(final String robotsTxtUrl, final String crawledUrl, final BrowserContext browserContext)
+            throws IOException {
         final RequestOptions requestOptions = RequestOptions.create().setMaxRedirects(0);
         // Firefox and WebKit have the headers on the context already
         final PlaywrightClient owner = usingSharedWorker ? SHARED_WORKER_OWNER : this;
-        if (owner != null && DEFAULT_BROWSER_NAME.equals(owner.browserName)
-                && getRequestHeaderOrigins(crawledUrl).contains(toOrigin(robotsTxtUrl))) {
+        final boolean chromium = owner != null && DEFAULT_BROWSER_NAME.equals(owner.browserName);
+        final boolean crawledSite = getRequestHeaderOrigins(crawledUrl).contains(toOrigin(robotsTxtUrl));
+        if (owner != null && owner.isForwardedByProxy(robotsTxtUrl)) {
+            return fetchRobotsTxtThroughProxy(owner.initParamMap, owner.resolveAuthentications(), robotsTxtUrl, !chromium || crawledSite);
+        }
+        if (chromium && crawledSite) {
             owner.getExtraHttpHeaders().forEach(requestOptions::setHeader);
         }
         final APIResponse response = browserContext.request().get(robotsTxtUrl, requestOptions);
