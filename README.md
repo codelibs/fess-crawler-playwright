@@ -25,7 +25,6 @@ A Playwright-based web crawler component for [Fess](https://fess.codelibs.org/) 
 - **Microsoft Playwright**: Browser automation
 - **Fess Crawler**: Core crawler framework
 - **Apache Commons Pool**: Connection pooling
-- **OpenSearch**: Search engine integration (provided scope)
 - **JUnit + UTFlute**: Testing framework
 
 ## Installation
