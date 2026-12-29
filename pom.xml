@@ -90,7 +90,7 @@
 							     relocation would not rewrite.
 							     The list is an include list rather than an exclude list because it is
 							     short and closed: everything else this module compiles against -
-							     fess-crawler, corelib, opensearch, log4j, and commons-pool2, which
+							     fess-crawler, corelib, log4j, and commons-pool2, which
 							     fess-crawler brings in on its own - is in WEB-INF/lib, which precedes
 							     WEB-INF/plugin on every class path Fess builds. -->
 							<artifactSet>
